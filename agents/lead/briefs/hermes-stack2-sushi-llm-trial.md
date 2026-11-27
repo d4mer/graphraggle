@@ -5,7 +5,7 @@ Background: ft serve rejected response_format and the prod swap rolled back; you
 bearer key from the runbook, never print it) enforces json_object/json_schema. Open questions this trial answers: M1 Max prefill on big contexts, the single slot, and recall.
 
 ## Precondition (coding agents share this endpoint, total_slots=1)
-Ask the operator is NOT needed: I will tell the operator. Before starting, check sushi /metrics (or equivalent) shows idle; if busy, wait/retry and say so in the report.
+The operator is told by me; you need not ask. Before starting, check sushi /metrics (or equivalent) shows idle; if busy, wait/retry and say so in the report.
 Stop immediately and report if sushi becomes unresponsive for other users (agent traffic is the endpoint's primary job).
 
 ## Setup (stack2 only)

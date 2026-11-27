@@ -69,7 +69,7 @@ flags. Do not start on GRAG-5, GRAG-7 or GRAG-8 (see "Out of scope").
    key contains `KEY`, `TOKEN`, `PASSWORD` or `SECRET`.
 8. If any STOP condition below fires, stop, write down exactly what you saw,
    and wait for the user. Do not improvise around it.
-9. Do not edit Plane or understory. List what should change in your report.
+9. Do not edit Plane or the knowledge base (Prism MCP; the old name for it was `understory`). List what should change in your report.
 
 ---
 

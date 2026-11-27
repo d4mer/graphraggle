@@ -34,6 +34,6 @@ one exception: dev-worker may read SOURCE transcripts in /home/maverick/work/sol
 - Commit and push only after the full suite passes (bare `.venv/bin/python -m pytest tests/ -q`; tests/conftest.py supplies env defaults).
 
 ## Access notes
-understory: curl POST http://192.168.1.185:3800/mcp (JSON-RPC, tools/call memory_add / memory_query), one request at a time, long timeouts; note path /projects/graphraggle-status-2026-10-12.md.
+prism: MCP http://127.0.0.1:3800/mcp (Bearer from ~/prism-data/prism-auth-token.local — read at runtime, never inline). Prefer concept_write/concept_patch/link_add over memory_add/memory_query; concept_write needs frontmatter `type`; never hand-edit bundle index.md/log.md. One request at a time, long timeouts; note path /projects/graphraggle-status-2026-10-12.md.
 Plane: ssh macbookm1.local, source ~/plane-selfhost/plane-mcp/agent-tokens.env, REST with X-API-Key; project bfd4e9a9-1ffb-4813-88f8-e44fc3ddd354 (GRAG-43..54 exist; states Todo 97f5df42, In Progress 45b07a8b, Done b318940a).
 Hermes approval dialogs only in its tmux pane (memory hermes-approval-dialogs). Hermes has been started on a fresh session (2026-10-13).
