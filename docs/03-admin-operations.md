@@ -67,6 +67,60 @@ curl -i http://localhost:8000/ingest/status \
   -H "Authorization: Bearer $RAG_API_KEY"
 ```
 
+## Pending and Processed Folders
+
+`PROCESSED_DOCS_DIR` (empty by default) decides whether a finished source file leaves the folder
+the scanner watches:
+
+1. Empty (shipped default): every file stays in `source_docs/` and `uploads/` forever. Nothing in
+   this section applies.
+2. Set (intended prod value `/app/processed_docs`, host dir `./processed_docs`): the moment a row
+   reaches `ingested`, its file moves to the same relative path under that folder. `source_docs/`
+   then shows only what is pending, failed, duplicated or otherwise needs a look, and
+   `processed_docs/` is the record of what is done.
+
+What does NOT change when a file moves:
+
+1. `documents.path` in `state/ingest.db` stays the original path - it is the key the citation join,
+   company attribution and every listing read. The new column `documents.processed_path` says
+   where the bytes are now (`NULL` means the file is still at `path`).
+2. The company, inferred from the first directory under the source folder.
+3. The name LightRAG stores, so answers and citations for existing documents are unchanged. A
+   reindex of a moved document re-reads it from `processed_path` and re-submits it under the same
+   name.
+4. Failure, duplicate, skipped and needs-attention rows keep their files in `source_docs/` - those
+   are the files an operator still has to look at.
+
+Backfill the documents ingested before the setting existed (dry run first):
+
+Run it inside the worker container: `documents.path` holds container paths (`/app/source_docs/...`),
+so a host run would record paths the worker cannot resolve. `run --rm` starts a one-off container
+with the same mounts while the worker itself stays stopped:
+
+```bash
+docker compose stop ingest-worker
+docker compose run --rm ingest-worker python scripts/move_processed.py
+docker compose start ingest-worker
+```
+
+If the dry run shows what you expected, apply it with the worker stopped again:
+
+```bash
+docker compose stop ingest-worker
+docker compose run --rm ingest-worker python scripts/move_processed.py --apply --worker-stopped
+docker compose start ingest-worker
+```
+
+With the paths already in `.env` the script needs no arguments; pass `--db`, `--source-docs`,
+`--uploads`, `--processed-docs` only when pointing it somewhere else.
+
+The script refuses to run while rows are in flight (`validating`/`accepted`/`submitted`/
+`processing`) unless you pass `--worker-stopped`, re-hashes each file after moving it, updates the
+row only when the digest matches, is idempotent, and writes
+`state/move_processed_manifest.json` (`old_path`, `new_path`, `sha256`) so a move can be undone by
+hand. A name clash in the processed folder never overwrites: both files are kept and the newcomer
+gets a short sha suffix, which the run logs.
+
 ## Query Readiness Check
 
 ```bash

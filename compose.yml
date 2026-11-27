@@ -47,6 +47,12 @@ services:
       volumes:
         - ./source_docs:/app/source_docs
         - ./uploads:/app/uploads
+        # PROCESSED_DOCS_DIR (empty by default = feature off). When set to /app/processed_docs,
+        # finished source files move here. Only the ingest worker reads or writes it; the mount
+        # is on gateway-api too so both containers see the same tree. Keep it a SIBLING of
+        # source_docs: the scan excludes it either way, but a sibling is what makes the
+        # operator's "what is still pending" view honest.
+        - ./processed_docs:/app/processed_docs
         - ./logs:/app/logs
         - ./state:/app/state
       ports:
@@ -68,6 +74,8 @@ services:
       volumes:
         - ./source_docs:/app/source_docs
         - ./uploads:/app/uploads
+        # See gateway-api above: the worker is the process that moves finished files here.
+        - ./processed_docs:/app/processed_docs
         - ./logs:/app/logs
         - ./state:/app/state
       depends_on:

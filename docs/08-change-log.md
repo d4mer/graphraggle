@@ -1302,3 +1302,59 @@ path production runs. Dormant on today's settings; a one-line fix if the lead wa
 Suite: `1712 passed, 2 skipped, 327 subtests passed` (base `8b13d32`: 1684 / 2 / 327), 28 new tests in
 `tests/test_openai_bridge_door.py`, including a transcription of Open WebUI 0.12.0's own stream parse and chip
 labelling so the operator-visible result is checked offline. The real Open WebUI check is Hermes' on stack2.
+
+## 2026-11-27 — the processed folder: a finished file leaves `source_docs/`, its row stays where it was
+
+The operator's complaint was about a folder, not a database: on the Thinkpad `source_docs/` fills up
+with files that are already processed, so it no longer shows what is waiting. Now a file whose row
+reaches final success moves to a separate folder, keeping its relative path, and
+`source_docs/` holds only pending / failed / duplicate / needs-a-look files.
+
+**The path coupling, decided before coding.** Everything else in the stack reads a document by its
+path, so `documents.path` is kept forever as the **logical key** — company attribution
+(`infer_company_from_path`), the citation join (`submitted_source` / basename), SHA duplicate
+detection, `supersedes_document_id`, `/ingest/reindex`, and every operator-facing listing all keep
+reading it. The new nullable column `documents.processed_path` (migration-safe, `ALTER TABLE`
+through `state_store.MIGRATIONS`) records where the bytes are now. The rule the tests pin: **writes
+and upstream names follow `path`; reads follow `read_path`/`processed_path`.** Consequences:
+
+- a moved document is submitted under its original name (`/documents/text` `file_source` is the
+  logical path; `/documents/upload` now passes the logical basename explicitly through
+  `LightRAGClient.post_file(..., filename=)`), so **LightRAG's stored `file_path`, the `rag-doc://`
+  labels and existing citations are unchanged**. No LightRAG-visible name changes, so no re-ingest.
+- `scan_once` does not re-ingest a moved file (there is nothing at the source path, and the row is
+  already `ingested`), and nothing flags it missing — `readiness_reason` stays `ingested`.
+- a second pass over the processed folder resolves each file back to its row (`processed_path`, else
+  the logical path the relative path implies) and feeds it to the same `handle_candidate`, so an
+  operator **reindex of a moved document** re-reads it from `processed_path` and re-submits it
+  unchanged. Files with no row in that folder are never ingested — they are counted and reported.
+- a destination name clash never overwrites: both files are kept, the newcomer takes
+  `<stem>-<sha8><ext>`, and the run logs it.
+
+**Trigger and safety.** The move happens on the one write that sets `ingested`
+(`worker.poll_track`), *after* it, and can never fail or re-queue the ingest: a failed move leaves
+the file in place, the row keeps its verdict, and `worker.processed_move` on the row says `failed`
+and why. Same-filesystem moves are `os.replace`; across mounts it is copy → `fsync` → re-hash →
+rename → `unlink`, and a temp copy whose digest disagrees is discarded while the source survives.
+Idempotent: an already-moved file reports `already_in_place`.
+
+**Settings**: `PROCESSED_DOCS_DIR` (**default empty = feature off**, so shipped behaviour and every
+existing test are unchanged until the operator enables it). Prod value `/app/processed_docs`, host
+dir `./processed_docs` — a sibling of `source_docs`, mounted on both gateway containers. A
+processed folder configured *inside* a scanned folder is excluded from the scan on purpose.
+
+**Image**: `Containerfile` now copies `scripts/` into the image. The backfill has to run where the
+paths in `documents.path` resolve — the worker recorded `/app/source_docs/...`, so a host run would
+store host paths the worker cannot open.
+
+**Backfill** for the documents ingested before the setting existed:
+`scripts/move_processed.py`, dry-run by default, `--apply` to act, refusing while rows are in flight
+unless `--worker-stopped` is passed, verifying the digest before and after, updating the row only on
+a match, idempotent, and writing `state/move_processed_manifest.json` (old path, new path, sha) for
+rollback. It shares one move rule with the worker (`app/processed_docs.py`) and imports the
+migration from `state_store.MIGRATIONS` rather than restating it.
+
+Suite: `1755 passed, 2 skipped, 330 subtests passed` (base `68c885b`: 1712 / 2 / 327), 43 new tests
+in `tests/test_processed_folder.py` and `tests/test_move_processed_script.py`. The live check on
+stack2 (enable the setting, run the backfill, confirm answers and citations for the 21 existing
+documents are byte-identical) is Hermes'.

@@ -53,6 +53,7 @@ mkdir -p \
   "$PROJECT_DIR/lightrag_store" \
   "$PROJECT_DIR/source_docs" \
   "$PROJECT_DIR/uploads" \
+  "$PROJECT_DIR/processed_docs" \
   "$PROJECT_DIR/logs" \
   "$PROJECT_DIR/state"
 
@@ -99,6 +100,11 @@ LIGHTRAG_INTERNAL_API_KEY={lightrag_api_key}
 SOURCE_DOCS_DIR=/app/source_docs
 UPLOADS_DIR=/app/uploads
 STATE_DB_PATH=/app/state/ingest.db
+# Empty = off (every file stays in source_docs). Set it to the sibling folder the compose
+# mounts and a finished document's file moves there the moment it is ingested, keeping its
+# relative path. source_docs then shows only what is still pending or needs a look, and
+# documents.processed_path in state/ingest.db records where the file went.
+# PROCESSED_DOCS_DIR=/app/processed_docs   # uncomment to turn the processed folder on
 
 INGEST_SCAN_INTERVAL_SECONDS=30
 INGEST_MAX_RETRIES=3
@@ -213,6 +219,7 @@ CMD ["uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8000"]
       volumes:
         - ./source_docs:/app/source_docs
         - ./uploads:/app/uploads
+        - ./processed_docs:/app/processed_docs
         - ./logs:/app/logs
         - ./state:/app/state
       ports:
@@ -234,6 +241,7 @@ CMD ["uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8000"]
       volumes:
         - ./source_docs:/app/source_docs
         - ./uploads:/app/uploads
+        - ./processed_docs:/app/processed_docs
         - ./logs:/app/logs
         - ./state:/app/state
       depends_on:
