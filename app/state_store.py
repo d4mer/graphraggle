@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS documents (
     source_uri TEXT,
     supersedes_document_id TEXT,
     ingested_at TEXT,
-    warnings_json TEXT
+    warnings_json TEXT,
+    processed_path TEXT
 );
 '''
 
@@ -78,6 +79,11 @@ MIGRATIONS: dict[str, str] = {
     # name and nothing else to go on. Recording what we sent is the one join key that cannot drift;
     # nullable and never rewritten for rows that predate it.
     "submitted_source": "ALTER TABLE documents ADD COLUMN submitted_source TEXT",
+    # Where the bytes are when the file has been moved out of the scanned folder. `path` stays
+    # the logical key forever - company attribution, the citation join, duplicate detection and
+    # every operator-facing `documents.path` keep reading it - and this column says where to
+    # find the file now. NULL means "still at path". See app/processed_docs.py.
+    "processed_path": "ALTER TABLE documents ADD COLUMN processed_path TEXT",
 }
 
 UNSET = object()
@@ -482,6 +488,7 @@ async def update_document_state(
     warnings_json: str | object = UNSET,
     original_filename: str | object = UNSET,
     retry_count: int | object = UNSET,
+    processed_path: str | object = UNSET,
     expect_track_id: str | None | object = UNSET,
     expect_status: str | object = UNSET,
 ) -> bool:
@@ -525,6 +532,10 @@ async def update_document_state(
         "warnings_json": warnings_json,
         "original_filename": original_filename,
         "retry_count": retry_count,
+        # Deliberately NOT in upsert_document's column list: a re-scan of the logical path
+        # must not invent or clear a processed_path. Only the mover (worker) and the
+        # backfill script write it, and they write NULL to say "the file is back at path".
+        "processed_path": processed_path,
     }
     for column, value in updates.items():
         if value is not UNSET:
@@ -615,6 +626,20 @@ async def get_document_by_path(path: str) -> dict | None:
     async with aiosqlite.connect(settings.state_db_path) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute("SELECT * FROM documents WHERE path=?", (path,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def get_document_by_processed_path(processed_path: str) -> dict | None:
+    """The row whose bytes now live at ``processed_path``.
+
+    This is the lookup that lets a moved file still be found by a reindex: the scan walks the
+    processed folder, resolves each file to its row here (or by the logical path it came from),
+    and reads the bytes from the processed location while every write stays keyed on ``path``.
+    """
+    async with aiosqlite.connect(settings.state_db_path) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM documents WHERE processed_path=?", (processed_path,))
         row = await cur.fetchone()
         return dict(row) if row else None
 

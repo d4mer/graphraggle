@@ -448,12 +448,16 @@ class TestIngestedRowCanBeRejected(_RealStore):
         seen: list[str] = []
         real_submit_file = worker.submit_file
 
-        async def _spy_submit(candidate: Path, source_type: str, digest: str, *, retry_reason=None):
+        async def _spy_submit(candidate: Path, source_type: str, digest: str, *,
+                              retry_reason=None, read_path=None):
             # The row as it stands when submit_file starts, i.e. what its writes
-            # (including the failure paths) will land on.
+            # (including the failure paths) will land on. `read_path` is where the bytes are
+            # when they are not at `candidate` (a file already moved to the processed folder);
+            # the spy forwards it so the real call is the real call.
             row = await state_store.get_document_by_path(str(candidate))
             seen.append((row or {}).get("status"))
-            return await real_submit_file(candidate, source_type, digest, retry_reason=retry_reason)
+            return await real_submit_file(candidate, source_type, digest,
+                                          retry_reason=retry_reason, read_path=read_path)
 
         client = AsyncMock()
         client.post_json = AsyncMock(return_value={"track_id": "track-new"})

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import document_identity
+from . import processed_docs
 from .config import settings
 from .lightrag_client import client
 from .docx_extract import DocxExtractError, extract_docx_payload
@@ -19,6 +20,7 @@ from .topic_embedder import embedder_from_settings
 from .state_store import (
     build_company_attribution,
     get_document_by_path,
+    get_document_by_processed_path,
     get_documents_by_sha256,
     increment_retry,
     init_db,
@@ -116,6 +118,16 @@ def sha256_of(path: Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def scan_root_for(source_type: str) -> Path:
+    """The folder a row's LOGICAL path is relative to.
+
+    Needed wherever a moved file has to be traced back to the pending folder it came from:
+    the company is inferred from the first directory under THAT root, and the processed
+    destination is the same relative path under the processed root.
+    """
+    return Path(settings.uploads_dir if source_type == "upload" else settings.source_docs_dir)
 
 
 def is_metadata_file(path: Path) -> bool:
@@ -889,7 +901,9 @@ async def mark_skipped_by_name(path: Path, root: Path, source_type: str, matched
     warn(f"Skipping {path}: basename matches INGEST_SKIP_BASENAMES ({matched})")
 
 
-async def mark_duplicate_candidate(path: Path, digest: str, duplicate_of: dict[str, Any], existing: dict[str, Any] | None) -> None:
+async def mark_duplicate_candidate(path: Path, digest: str, duplicate_of: dict[str, Any],
+                                   existing: dict[str, Any] | None,
+                                   *, read_path: Path | None = None) -> None:
     warnings_json = merge_warning_metadata(
         existing.get("warnings_json") if existing else None,
         duplicate_of=duplicate_of,
@@ -931,7 +945,7 @@ async def mark_duplicate_candidate(path: Path, digest: str, duplicate_of: dict[s
         track_id=None,
         query_ready=False,
         content_hash=digest,
-        byte_size=path.stat().st_size,
+        byte_size=(read_path or path).stat().st_size,
         ingested_at=None,
         retry_count=0,
         warnings_json=warnings_json,
@@ -939,14 +953,27 @@ async def mark_duplicate_candidate(path: Path, digest: str, duplicate_of: dict[s
     warn(f"Skipping duplicate content for {path}: {duplicate_of.get('path')}")
 
 
-async def submit_file(path: Path, source_type: str, digest: str, *, retry_reason: str | None = None) -> None:
+async def submit_file(
+    path: Path,
+    source_type: str,
+    digest: str,
+    *,
+    retry_reason: str | None = None,
+    read_path: Path | None = None,
+) -> None:
+    """Submit one file. ``path`` is the LOGICAL path (the state row's key, and the name the
+    gateway sends upstream); ``read_path`` is where the bytes actually are when that differs,
+    i.e. after the file has moved to the processed folder. Every write here is keyed on
+    ``path``, every read on ``read_path or path``, and the upstream-visible name is taken from
+    ``path`` so a move can never change a citation."""
+    source_file = Path(read_path) if read_path is not None else path
     existing = await get_document_by_path(str(path))
     company = existing.get("company") if existing else None
     original_filename = existing.get("original_filename") if existing else None
     filename = existing.get("filename") if existing else None
-    byte_size = path.stat().st_size
+    byte_size = source_file.stat().st_size
 
-    verdict = validate_file(path, sha256=digest, file_size=byte_size)
+    verdict = validate_file(source_file, sha256=digest, file_size=byte_size)
     warnings_json = existing.get("warnings_json") if existing else None
 
     if verdict.verdict == "reject":
@@ -1009,9 +1036,9 @@ async def submit_file(path: Path, source_type: str, digest: str, *, retry_reason
     prep_updates: dict[str, Any] = {}
     structure_params: dict[str, Any] | None = None
     structure_updates: dict[str, Any] = {}
-    if path.suffix.lower() in TEXT_EXTENSIONS:
+    if source_file.suffix.lower() in TEXT_EXTENSIONS:
         try:
-            text_payload, detected_encoding = read_text_with_fallbacks(path)
+            text_payload, detected_encoding = read_text_with_fallbacks(source_file)
             text_payload = normalize_text_submission_payload(text_payload)
             # Order matters: transcript_prep labels turns and inserts its headers,
             # then the structure chunker decides where the cuts fall in that text.
@@ -1047,11 +1074,11 @@ async def submit_file(path: Path, source_type: str, digest: str, *, retry_reason
                 ),
             )
             return
-    elif uses_pptx_extract(path):
+    elif uses_pptx_extract(source_file):
         # packet-27: extract the deck (slides, tables, groups, notes) and submit
         # it as text. LightRAG's own pptx extractor drops all of that.
         try:
-            text_payload = extract_pptx_payload(path)
+            text_payload = extract_pptx_payload(source_file)
         except PptxExtractError as exc:
             await update_document_state(
                 str(path),
@@ -1082,10 +1109,10 @@ async def submit_file(path: Path, source_type: str, digest: str, *, retry_reason
             warn(f"PPTX extraction failed for {path}: {exc.error_code}: {exc}")
             return
 
-    elif uses_binary_extract(path):
-        kind = path.suffix.lower().lstrip(".")
+    elif uses_binary_extract(source_file):
+        kind = source_file.suffix.lower().lstrip(".")
         try:
-            text_payload, backend_used = extract_binary_payload_with_backend(path)
+            text_payload, backend_used = extract_binary_payload_with_backend(source_file)
         except (PdfExtractError, DocxExtractError) as exc:
             # Never lose a document: the parser failed, so do what this file did before
             # the route existed and let LightRAG parse the bytes. The reason is recorded
@@ -1186,7 +1213,11 @@ async def submit_file(path: Path, source_type: str, digest: str, *, retry_reason
                 body["chunking"] = structure_params
             resp = await client.post_json("/documents/text", body)
         else:
-            resp = await client.post_file("/documents/upload", str(path))
+            # The upload door names the document by the multipart filename, so a file read from
+            # the processed folder still has to go up under its LOGICAL name (today those names
+            # are the same string; after a move they would not be without this).
+            resp = await client.post_file("/documents/upload", str(source_file),
+                                          filename=path.name)
     except Exception as exc:
         retryable = is_transient_exception(exc)
         error_code = "submit_transient_failed" if retryable else "submit_terminal_failed"
@@ -1458,7 +1489,7 @@ async def poll_track(doc: dict[str, Any]) -> None:
                     f"indexed under {mismatch['suppressed_by_path']}"
                 )
                 return
-            await update_document_state(
+            ingested_written = await update_document_state(
                 doc["path"],
                 expect_track_id=track_id,
                 expect_status=doc.get("status"),
@@ -1487,6 +1518,13 @@ async def poll_track(doc: dict[str, Any]) -> None:
                     },
                 ),
             )
+            if ingested_written:
+                # Final success is the trigger for the processed-folder move, and it is
+                # deliberately on this side of the write: if the move fails the row is still
+                # ingested and queryable, the file is still in the pending folder, and the next
+                # run of scripts/move_processed.py can redo it. Moving BEFORE the write would
+                # strand a row whose file had already left the scanned folder.
+                await move_processed_file(doc)
         else:
             await update_document_state(
                 doc["path"],
@@ -1582,7 +1620,83 @@ async def poll_track(doc: dict[str, Any]) -> None:
             )
 
 
-async def handle_candidate(path: Path, source_type: str, root: Path) -> None:
+def configured_processed_root() -> Path | None:
+    """The processed folder, or None when it is configured somewhere it cannot live.
+
+    A processed folder that IS a scanned folder, or contains one, would hide the pending files
+    from the scan (the scan excludes it) - so ingestion would stop, silently, on a typo in .env.
+    Treated as off for that scan and said out loud instead.
+    """
+    processed = processed_docs.processed_root()
+    if processed is None:
+        return None
+    for base in (Path(settings.source_docs_dir), Path(settings.uploads_dir)):
+        if processed == base or processed_docs.under_root(base, processed):
+            warn(f"PROCESSED_DOCS_DIR={processed} is or contains the scanned folder {base}:"
+                 " the processed folder is disabled for this scan")
+            return None
+    return processed
+
+
+async def move_processed_file(doc: dict[str, Any]) -> dict[str, Any]:
+    """Move a just-ingested file to the processed folder and record it on the row.
+
+    A no-op when ``PROCESSED_DOCS_DIR`` is unset (the shipped default), and never raises:
+    the document reached final success and that verdict is not revisited here. The row keeps
+    ``path`` as its key and gains ``processed_path``, which is how a later reindex finds the
+    bytes again. Idempotent: a row already pointing at a processed file reports
+    ``already_in_place`` rather than copying anything.
+    """
+    dest_root = configured_processed_root()
+    if dest_root is None:
+        return {"status": "off", "destination": None, "reason": None}
+
+    logical = Path(str(doc.get("path") or ""))
+    if not logical.is_absolute() or not str(logical):
+        return {"status": processed_docs.OUTSIDE_ROOT, "destination": None,
+                "reason": "row path is not absolute"}
+    root = scan_root_for(str(doc.get("source_type") or ""))
+    row = await get_document_by_path(str(logical))
+    read_path = None
+    if row and row.get("processed_path"):
+        read_path = Path(str(row["processed_path"]))
+
+    report = processed_docs.move_into_processed(logical, root, dest_root, read_path=read_path)
+    worker_updates: dict[str, Any] = {
+        "processed_move": report["status"],
+        "processed_move_reason": report["reason"],
+        "processed_move_collision": report["collision"],
+    }
+    # Record the outcome either way: "why is this finished file still in source_docs?" is
+    # otherwise unanswerable from the database. A failed move never clears an existing
+    # processed_path - the file may well still be at it, and dropping the pointer would make an
+    # ingestable document unfindable.
+    updates: dict[str, Any] = {
+        "warnings_json": merge_warning_metadata(
+            (row or {}).get("warnings_json"),
+            worker_updates=worker_updates,
+        ),
+    }
+    if report["destination"] is not None:
+        updates["processed_path"] = report["destination"]
+    await update_document_state(str(logical), **updates)
+    if report["collision"] == "collision_sha_suffix":
+        warn(f"Processed folder already held {report['destination']}; kept both as "
+             f"{Path(str(report['destination'])).name} for {logical}")
+    if report["status"] not in (processed_docs.MOVED, processed_docs.ALREADY_IN_PLACE):
+        warn(f"Not moved to the processed folder ({logical}): {report['status']}: "
+             f"{report['reason']}")
+    return report
+
+
+async def handle_candidate(path: Path, source_type: str, root: Path,
+                           *, read_path: Path | None = None) -> None:
+    """One scanned file. ``path`` is the logical path (row key, upstream name);
+    ``read_path`` is where its bytes are when that is not ``path`` - a document already moved
+    to the processed folder and sent back to work by a reindex. Every state write below is
+    keyed on ``path``; every read of bytes uses ``read_path or path``.
+    """
+    source_file = Path(read_path) if read_path is not None else path
     if should_skip_path(path, root, source_type):
         return
 
@@ -1606,10 +1720,10 @@ async def handle_candidate(path: Path, source_type: str, root: Path) -> None:
             track_id=None,
             validation_state="not_run",
             query_ready=False,
-            byte_size=path.stat().st_size,
+            byte_size=source_file.stat().st_size,
         )
 
-    digest = sha256_of(path)
+    digest = sha256_of(source_file)
     existing = await get_document_by_path(str(path))
     if existing is None:
         return
@@ -1647,7 +1761,7 @@ async def handle_candidate(path: Path, source_type: str, root: Path) -> None:
             track_id=None,
             query_ready=False,
             content_hash=digest,
-            byte_size=path.stat().st_size,
+            byte_size=source_file.stat().st_size,
             retry_count=0,
             ingested_at=None,
             warnings_json=merge_warning_metadata(
@@ -1699,7 +1813,7 @@ async def handle_candidate(path: Path, source_type: str, root: Path) -> None:
         # ``accepted`` (scan door) or left at ``pending`` (upload door, which
         # flags the duplicate but never submits it). Both get the terminal status
         # here, once.
-        await mark_duplicate_candidate(path, digest, duplicate_of, existing)
+        await mark_duplicate_candidate(path, digest, duplicate_of, existing, read_path=source_file)
         return
 
     orphaned_duplicate = False
@@ -1716,7 +1830,7 @@ async def handle_candidate(path: Path, source_type: str, root: Path) -> None:
             track_id=None,
             query_ready=False,
             content_hash=digest,
-            byte_size=path.stat().st_size,
+            byte_size=source_file.stat().st_size,
             retry_count=0,
             ingested_at=None,
             warnings_json=merge_warning_metadata(
@@ -1802,22 +1916,28 @@ async def handle_candidate(path: Path, source_type: str, root: Path) -> None:
         status="accepted",
         query_ready=False,
         content_hash=digest,
-        byte_size=path.stat().st_size,
+        byte_size=source_file.stat().st_size,
         ingested_at=None,
         warnings_json=merge_warning_metadata(
             existing.get("warnings_json"),
             worker_updates=cleared_reindex_updates(cross_company_guard_updates(cross_company_match)),
         ),
     )
-    await submit_file(path, source_type, digest, retry_reason=retry_reason)
+    await submit_file(path, source_type, digest, retry_reason=retry_reason, read_path=source_file)
 
 
 async def scan_once() -> None:
+    processed = configured_processed_root()
     for base, source_type in ((Path(settings.source_docs_dir), "filesystem"), (Path(settings.uploads_dir), "upload")):
         if not base.exists():
             continue
         for path in base.rglob("*"):
             if not path.is_file():
+                continue
+            # A processed folder configured INSIDE a scanned folder (the brief allows a
+            # subfolder) must never be walked as pending material: the moved file would look
+            # like a new document and be ingested a second time.
+            if processed is not None and processed_docs.under_root(path, processed):
                 continue
             # Before the unsupported-extension branch: a staged upload temp file
             # must produce no row at all, not a `rejected` one.
@@ -1903,6 +2023,86 @@ async def scan_once() -> None:
                             },
                         ),
                     )
+
+    if processed is not None:
+        await scan_processed_once(processed)
+
+
+async def resolve_processed_file(path: Path, processed: Path) -> dict[str, Any] | None:
+    """The state row a file in the processed folder belongs to, or None.
+
+    Two keys, in order of trust: the row that recorded this exact destination
+    (``processed_path``), then the row whose LOGICAL path this relative path would have come
+    from - which is what makes a move whose row write was lost self-healing, and what lets a
+    collision-suffixed archive copy be recognised as not-source-material instead of guessing.
+    """
+    row = await get_document_by_processed_path(str(path))
+    if row is not None:
+        return row
+    relative = processed_docs.relative_under(path, processed)
+    if relative is None:
+        return None
+    for source_type in ("filesystem", "upload"):
+        row = await get_document_by_path(str(scan_root_for(source_type) / relative))
+        if row is not None:
+            return row
+    return None
+
+
+async def scan_processed_once(processed: Path) -> None:
+    """Second pass: files already moved, and the rows that still need work on them.
+
+    This pass never creates a row. A file here belongs to a row that is already ``ingested``;
+    the only reasons it can need the scan again are an operator reindex (the row went to
+    ``pending`` with a reindex marker, and there is no file left in the pending folder to
+    trigger the ordinary pass) or content that changed under the processed copy. Anything with
+    no row is not source material - a hand-dropped file, or the archive copy a destination
+    collision kept - and is counted and left alone rather than ingested.
+
+    A row whose file is ALSO back in the pending folder is left to the ordinary pass: handling
+    both copies in one scan would re-submit the old bytes after the new ones.
+    """
+    if not processed.exists():
+        return
+    unmapped = 0
+    for path in processed.rglob("*"):
+        if not path.is_file():
+            continue
+        if should_skip_path(path, processed, "filesystem"):
+            continue
+        row = await resolve_processed_file(path, processed)
+        if row is None:
+            unmapped += 1
+            continue
+        logical = Path(str(row.get("path") or ""))
+        if logical.exists():
+            continue
+        source_type = str(row.get("source_type") or "filesystem")
+        try:
+            await handle_candidate(logical, source_type, scan_root_for(source_type), read_path=path)
+        except Exception as exc:
+            # The row exists by construction here, so this reports against it; it never
+            # invents one.
+            existing = await get_document_by_path(str(logical))
+            if existing is None:
+                continue
+            await update_document_state(
+                str(logical),
+                status="failed",
+                error_stage="submit",
+                error_code="ingest_execution_failed",
+                error_message="Worker failed while handling candidate",
+                error_detail=str(exc),
+                last_error=str(exc),
+                query_ready=False,
+                warnings_json=merge_warning_metadata(
+                    existing.get("warnings_json"),
+                    worker_updates={"failure_class": "transient", "retryable": True},
+                ),
+            )
+    if unmapped:
+        warn(f"{processed}: {unmapped} file(s) with no state row are not ingested from the "
+             "processed folder; put pending files in the source folder")
 
 
 async def main() -> None:

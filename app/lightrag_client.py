@@ -22,10 +22,14 @@ class LightRAGClient:
             resp.raise_for_status()
             return resp.json()
 
-    async def post_file(self, path: str, file_path: str) -> dict:
+    async def post_file(self, path: str, file_path: str, filename: str | None = None) -> dict:
+        """Upload a file. ``filename`` overrides the multipart name; LightRAG stores THAT as
+        the document's name, so a file read from somewhere other than the path the gateway
+        records (the processed folder) must still go up under the recorded name.
+        """
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             with open(file_path, "rb") as f:
-                files = {"file": (file_path.split("/")[-1], f)}
+                files = {"file": (filename or file_path.split("/")[-1], f)}
                 resp = await client.post(f"{self.base_url}{path}", headers=self.headers, files=files)
             resp.raise_for_status()
             return resp.json()
