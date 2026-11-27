@@ -21,8 +21,7 @@ a. Health 200. A FRESH, uncached mix-mode query (the one that failed on ft serve
 b. Timing: 10 mix queries sequentially, record p50/p95, and the share of time in generation vs retrieval if the log shows it. Context sizes (tokens) if visible.
 c. 100-probe regression, same driver and judge as the structure-cutover-2 baseline (86/100 evidence_in_context; p50 ~85 s, p95 ~128 s on sigma; driver staged at
    scratch/prod-recall-20261125/run.py). Pace per the single slot, no concurrency. Report ok count, refusals, hallucinations, errors, p50/p95. Mention any 408/timeouts.
-d. One ingest on stack2 only: a small new test document (use a document already known to you, e.g. a copy of an existing small transcript under a new name so it is a different sha
-   is NOT acceptable; use the smallest real unseen staged file if any, otherwise skip d and say so). Report entity/relation counts and extraction time vs the same doc's sigma time if known.
+d. One ingest on stack2 only, if a smallest real unseen staged file exists (do not re-ingest a renamed copy of an existing doc). Report entity/relation counts and extraction time; otherwise skip d and say so.
 
 ## Finish
 Restore stack2 to its prior .env (or leave it on sushi and say so), stop stack2 if it was stopped before. Prod diff must be empty: container ids/uptimes unchanged, .env sha unchanged.
