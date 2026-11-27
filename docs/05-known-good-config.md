@@ -408,8 +408,14 @@ Gateway defaults that are **in force without being written in `.env`**:
 
 ## Validated Worker Rules
 
-1. uploads stay in `uploads/`
-2. `source_docs/__enqueued__` is ignored
+1. uploads stay in `uploads/` — until `PROCESSED_DOCS_DIR` is set, after which a finished upload
+   moves to the same relative path under the processed folder, exactly like a source file
+2. a finished source file (`status=ingested`) moves out of `source_docs/` to
+   `PROCESSED_DOCS_DIR/<its relative path>`; `documents.path` keeps the original path as the row's
+   key, `documents.processed_path` says where the bytes are, and the name submitted upstream (and
+   therefore every existing citation) does not change. Empty `PROCESSED_DOCS_DIR` (default) moves
+   nothing. Failed, duplicate, skipped and needs-attention files stay where they are.
+3. `source_docs/__enqueued__` is ignored
 3. text-like files ingest through `/documents/text`
 4. binary docs ingest through `/documents/upload`
 5. `INGEST_SKIP_BASENAMES` (default `manifest.json`) is never submitted. The rule

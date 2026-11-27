@@ -17,6 +17,15 @@ class Settings(BaseSettings):
     uploads_dir: str = Field(alias="UPLOADS_DIR")
     state_db_path: str = Field(alias="STATE_DB_PATH")
 
+    # The processed folder. Empty (the shipped default) means the feature is OFF: nothing
+    # moves, nothing is scanned, and `documents.processed_path` stays NULL everywhere. Set it
+    # to a sibling of SOURCE_DOCS_DIR (NOT a subfolder of it - the scan excludes it anyway,
+    # but a sibling is what makes the operator's view honest) and a file moves there the moment
+    # its row reaches `ingested`, keeping its relative path so company attribution and the
+    # reindex lookup still work. `documents.path` remains the logical key; `processed_path`
+    # records where the bytes are now.
+    processed_docs_dir: str = Field(default="", alias="PROCESSED_DOCS_DIR")
+
     ingest_scan_interval_seconds: int = Field(default=30, alias="INGEST_SCAN_INTERVAL_SECONDS")
     ingest_max_retries: int = Field(default=3, alias="INGEST_MAX_RETRIES")
     # Basenames the scanner never ingests, comma-separated, matched on the whole

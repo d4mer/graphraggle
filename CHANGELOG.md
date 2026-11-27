@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-11-27
+
+### Processed folder: finished source files leave `source_docs/`
+
+1. Added the setting `PROCESSED_DOCS_DIR` (default empty = feature off) to `app/config.py`, mounted in `compose.yml` as `./processed_docs:/app/processed_docs` on `gateway-api` and `ingest-worker`, and documented in the `.env` scaffold in `scripts/install_rag_stack.sh`.
+2. Created `app/processed_docs.py`: the move rule, shared by the worker and the backfill script. Relative path preserved under the processed root; collision keeps both files with a `<stem>-<sha8><ext>` suffix and logs it; same-filesystem `os.replace`, cross-mount copy + `fsync` + re-hash + rename + `unlink`; never raises, never overwrites.
+3. `app/state_store.py`: new nullable `documents.processed_path` column (in `SCHEMA` and in `MIGRATIONS`, so existing databases migrate on `init_db`), settable through `update_document_state`, plus `get_document_by_processed_path`. `documents.path` remains the logical key.
+4. `app/worker.py`: on the write that makes a row `ingested`, `move_processed_file` moves the file and records `processed_path` (and `worker.processed_move` / `processed_move_reason` in `warnings_json`). A move can never fail or re-queue an ingest. `handle_candidate`/`submit_file`/`mark_duplicate_candidate` take a `read_path` so a moved file can be re-submitted while every state write and the upstream `file_source` stay keyed on the logical path. `scan_once` skips the processed root, and the new `scan_processed_once` resolves processed files back to their rows so a reindex of a moved document re-ingests it from `processed_path`; files with no row are never ingested.
+5. `app/lightrag_client.py`: `post_file` takes an optional `filename`, so an upload read from the processed folder still goes upstream under the name LightRAG already stored.
+6. Created `scripts/move_processed.py` (dry-run by default, `--apply`, refuses while rows are in flight unless `--worker-stopped`, verifies sha before/after, idempotent, writes `state/move_processed_manifest.json` for rollback).
+7. `Containerfile`: `COPY scripts /app/scripts`, so the backfill runs inside the container that owns the paths recorded in `documents.path`.
+8. Added 43 tests in `tests/test_processed_folder.py` and `tests/test_move_processed_script.py`. Docs: `docs/02-daily-workflow.md`, `docs/03-admin-operations.md`, `docs/05-known-good-config.md`, `docs/08-change-log.md`, `.gitignore`.
+
 ## 2026-05-06
 
 ### Packet 16: GraphRAG Adaptive Expansion

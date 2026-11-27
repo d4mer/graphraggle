@@ -16,6 +16,7 @@ lightrag_store/
 lightrag_inputs/
 source_docs/
 uploads/
+processed_docs/
 logs/
 state/
 

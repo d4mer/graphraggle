@@ -36,6 +36,15 @@ cp ~/Desktop/policy.pdf ~/rag-project/source_docs/company_a/
 
 In this example, `company` is inferred as `company_a`, `company_source` is `path_inferred`.
 
+Once a document is fully ingested its file leaves `source_docs/` and lands in the
+`processed_docs/` folder next to it, keeping its relative path (`source_docs/company_a/policy.pdf` becomes
+`processed_docs/company_a/policy.pdf`). `source_docs/` is then the queue: it holds only what is
+still waiting, failed, duplicated or otherwise needing a look. `processed_docs/` is the record of
+what is done. Nothing about the document changes - it keeps the same name, the same company and
+the same citations - and a reindex finds the file in the processed folder. If the setting
+`PROCESSED_DOCS_DIR` is empty (the shipped default) nothing moves and `source_docs/` keeps every
+file; see `docs/03-admin-operations.md`.
+
 ### Option B: Upload through the API
 
 ```bash
