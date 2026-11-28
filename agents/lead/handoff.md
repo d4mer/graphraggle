@@ -1,5 +1,17 @@
 # Handoff - lead
 
+Last updated: 2026-11-28 (addendum on top of the 2026-10-31 body below, which is stale where it conflicts).
+
+## Delta since 2026-10-31 (verified 2026-11-28 from git log + Hermes report)
+- Prod = structure-cutover-12 (processed folder: finished files leave source_docs/, row keeps logical path). Store 44 processed / 0 failed in LightRAG;
+  gateway 43 ingested + 1 documented failed (UAT row, healthy in LightRAG, do not force-resubmit).
+- 2026-11-25 LLM swap to delta qwen3.8-flash-next ROLLED BACK (ft serve lacks response_format). Prod LLM stays sigma qwen3.8-flash.
+- 2026-11-27 sushi trial on stack2 aborted (too slow, p50 ~7 min); macbookm1 sushi deployment reversed, omlx primary again (Prism decisions/).
+- 2026-11-27 incident recovery done (backup prod-store-20261127T160735Z + deltahome, 12 failed batch entries cleared, 15/15 resubmitted).
+- PENDING: Hermes stack2 LLM A/B (briefs/hermes-stack2-llm-compare.md, qwen3.6-35b macbookm1 vs flash-next sigma). Hermes ran only response_format probes,
+  was told STOP, and is standing by for the operator's go. Nothing running; prod untouched.
+- master == origin/master at session start (0 0).
+
 Last updated: 2026-10-31 (structure-cutover-2 LIVE; PPTX ingested; both backups off-host). Replaces the 2026-10-14 handoff.
 
 ## Goal
