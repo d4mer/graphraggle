@@ -1358,3 +1358,85 @@ Suite: `1755 passed, 2 skipped, 330 subtests passed` (base `68c885b`: 1712 / 2 /
 in `tests/test_processed_folder.py` and `tests/test_move_processed_script.py`. The live check on
 stack2 (enable the setting, run the backfill, confirm answers and citations for the 21 existing
 documents are byte-identical) is Hermes'.
+
+## 2026-12-03 — the keyword fix reaches every door, and the LLM has a one-command fallback
+
+Two pieces, one defect and the incident tooling that came out of it. The 2026-12-02
+stack2 A/B of **qwen3.6-35b on macbookm1** as a fallback for the shared **sigma
+qwen3.8-flash** scored 81/100 against sigma's 85/100, and most of the -4 was one
+mechanical defect rather than the model: about 2% of LightRAG's own keyword-extraction
+calls come back as a JSON **list**, LightRAG logs
+`Keyword extraction payload is not a JSON object: list` and empties both keyword sets,
+and the answer degrades to bare chunks or to the canned no-context text.
+
+**Why issue-08's fix did not stop it.** The gateway has supplied validated keywords
+since issue-08 so LightRAG skips its own extraction, but that supply was called from
+exactly one function — `answer_ollama_bridge_direct` — so it covered `/api/chat`,
+`/api/generate` and `/v1/chat/completions` and nothing else. The bearer **`/query` door
+built its own payload with no keyword keys at all** (`app/api.py`, `execute_query_pass`),
+and `RETRIEVAL_MODE_DEFAULT=mix` is a mode where LightRAG extracts. That is the door the
+A/B, `scripts/eval_run.sh:144,177` and `docs/ops/gl10-stack2-runbook.md:118` use. Also
+unprotected: the door's multi-query rewrite passes and company-scoped pass
+(`/query/data` and its `/query` fallback in `app/scoped_pass.py`), `/generate-document`
+(`app/generation.py`, `mode: hybrid`), the bridge when
+`BRIDGE_BACKEND=gateway_pipeline`, and `scripts/overnight_loop.py:2358`'s recall probes,
+which go straight to LightRAG by design. And one hole inside the mechanism itself:
+LightRAG skips its own extraction only when a supplied list is **non-empty**
+(`operate.py:4866`), so the bridge sending `[], []` — which `fallback_keywords()` can
+produce — handed extraction straight back to the LLM.
+
+**Now (extending the same mechanism, not a parallel one):**
+
+- `app/keywords.py` gains `prepare_keywords()` / `attach_keywords()` /
+  `mode_uses_keyword_extraction()`: the one rule every door uses. `naive` and `bypass`
+  passes send nothing extra — LightRAG never extracts keywords there, so a keyword call
+  for them would be pure cost.
+- The `/query` door runs the step once per KG-mode retrieval, including **one per
+  multi-query rewrite** (keywords follow the query of the pass, not the caller's text),
+  and the scoped pass carries them into `/query/data`. `/generate-document` does the same
+  for its `hybrid` retrieval.
+- A supplied payload is never `[], []`: when the deterministic fallback finds no terms,
+  the question itself is seeded into `ll_keywords` (`seed_origin_query`, 200-char cap).
+  That is LightRAG's own `Forced low_level_keywords to origin query`
+  (`operate.py:4652-4657`) applied by the gateway at every length, instead of the canned
+  failure at ≥50 characters (`operate.py:4658-4660`).
+- List coercion widened to match what oMLX actually returns: the first element carrying
+  both keyword keys wins, one level of nesting is flattened (`[obj]`, `[junk, obj]`,
+  `[[obj]]`); tool-call-shaped arrays and lists with no keyword object stay rejected,
+  with their issue-08 reasons.
+- Supplied keywords are clamped inside LightRAG's own request limits (64 items, 512
+  chars — `constants.py:604-605`, `api/routers/query_routes.py:177-186`) because a long
+  quoted phrase in a question would otherwise turn the retrieval into an HTTP 422.
+- One switch for all of it: `KEYWORD_SUPPLY`, with the existing `BRIDGE_KEYWORD_SUPPLY`
+  kept as an alias of the *same* setting (default on), so an older `.env` cannot end up
+  half protected.
+- Observability: `/query` answers carry `query_scope.keyword_step` (`passes`,
+  `supplied_passes`, `sources`, `attempts`, `failure_reasons`, `seeded`) and the query log
+  line gains `keyword_passes` / `keyword_supplied_passes` / `keyword_sources` /
+  `keyword_failure_reasons` / `keyword_seeded`; the bridge line gains
+  `keyword_seeded`. `supplied_passes < passes` is the number that says a request went
+  unprotected. `StageTimer` gained `add()` because the keyword step runs once per pass.
+
+**The switch** is two env files and one variable, no new service, no automatic failover:
+`compose.yml` now loads `.env` and then `.env.llm.${LLM_PROFILE:-sigma}` for
+`lightrag-server`, `gateway-api` and `ingest-worker` (in Compose the last env file wins),
+`.env.llm.sigma` is committed and **sets nothing** — so the default is exactly the
+configuration every measured run used, and a production directory that has never heard of
+profiles keeps starting. `.env.llm.fallback` is host-local and gitignored.
+`LLM_PROFILE=fallback docker compose up -d` switches, `LLM_PROFILE=sigma docker compose up
+-d` rolls back, and `docs/ops/llm-fallback-runbook.md` carries the setup, the
+`docker inspect` check for which profile is live, the two-minute verification, and the
+limit stated plainly: **macbookm1 also serves production embeddings and rerank, so this
+fallback covers a sigma-side outage only, never a macbookm1 outage.**
+
+Suite: `1787 passed, 2 skipped, 330 subtests passed` (base `b2de428`: 1755 / 2 / 330),
+32 new tests: +16 in `tests/test_keywords.py` (list coercion, seeding, clamping, the
+never-both-empty rule, `prepare_keywords` gates), 13 in the new
+`tests/test_query_door_keywords.py` (the `/query` door's passes, the scoped pass and its
+keyword hint, the generation door, and the two names of the one switch), +3 in
+`tests/test_compose_config.py` (env-file order, the empty default profile, the ignore
+rule). Two existing tests were updated because they pinned the old behaviour:
+`tests/test_keywords.py`'s two-object-array rejection (now accepted, with a new
+rejection case beside it) and `tests/test_scoped_pass.py`'s payload-bytes test (the
+keyword keys are now the only difference, and it says so).
+Hermes validates the switch on stack2 after merge.

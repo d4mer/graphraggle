@@ -7,9 +7,11 @@ This directory contains the repo-local OPS control-plane docs for the GraphRAG h
 1. [Packet execution workflow](./packet-execution-workflow.md)
 2. [Live stack verification checklist](./live-stack-verification-checklist.md)
 3. [Rollback and containment](./rollback-and-containment.md)
-4. [Operator evidence guide](./operator-evidence-guide.md)
-5. [Release readiness checklist](./release-readiness-checklist.md)
-6. [Templates](./templates/)
+4. [LLM fallback runbook](./llm-fallback-runbook.md) — switch production between sigma and
+   qwen3.6-35b on macbookm1 in one command, and back
+5. [Operator evidence guide](./operator-evidence-guide.md)
+6. [Release readiness checklist](./release-readiness-checklist.md)
+7. [Templates](./templates/)
 
 ## Usage
 

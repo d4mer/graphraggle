@@ -257,6 +257,33 @@ curl -s http://localhost:8000/ingest/status \
 
 Unscoped documents are excluded from company-scoped queries. If a document was uploaded without a company and you later query with `company=...`, it will not appear in results.
 
+## Answers come back near-empty or "No relevant context found"
+
+If LightRAG's log shows:
+
+```
+Keyword extraction payload is not a JSON object: list
+```
+
+then the retrieval ran with **empty keyword sets**: LightRAG extracts query keywords itself
+with one `response_format={"type": "json_object"}` call and no retry, and an oMLX-served
+model answers that call with a JSON list roughly 2% of the time. Short queries then survive
+on bare chunk retrieval; queries of 50 characters or more get the canned no-context answer.
+
+The gateway prevents it by extracting and validating the keywords itself and sending them as
+`hl_keywords`/`ll_keywords` (`KEYWORD_SUPPLY`, on by default, every door since 2026-12-03).
+To check one request:
+
+```bash
+curl -s -X POST localhost:8020/query -H "Authorization: Bearer $RAG_API_KEY" \
+  -H 'Content-Type: application/json' -d '{"query":"<your question>"}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["query_scope"]["keyword_step"])'
+```
+
+`supplied_passes` must equal `passes`. If it does not, `KEYWORD_SUPPLY` is off, or
+`keyword_failure_reasons` in the query log names why the gateway's own keyword answer was
+rejected. Full background and the LLM switch: `docs/ops/llm-fallback-runbook.md`.
+
 ## Document is ingested but `query_ready` is false
 
 Check `readiness_reason`:

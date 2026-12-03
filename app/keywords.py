@@ -1,17 +1,28 @@
-"""Gateway-side keyword extraction for the Ollama bridge (issue-08 keyword fix).
+"""Gateway-side keyword extraction for EVERY gateway door (issue-08 keyword fix).
 
 LightRAG v1.5.7 extracts query keywords itself with a bare
-``response_format={"type": "json_object"}`` call (operate.py ~5048). The local
-oMLX server accepts that field but does not enforce it, and about 15% of draws
-return an array wrapping the object, a tool-call-shaped array, or a degenerate
-payload. LightRAG then logs "Keyword extraction payload is not a JSON object:
-list", gets empty keyword lists, and answers with the canned no-context text
-(queries >= 50 chars) or silently degrades (shorter queries).
+``response_format={"type": "json_object"}`` call (operate.py:5039, one call, no
+retry). The local oMLX server accepts that field but does not enforce it, and
+about 15% of draws return an array wrapping the object, a tool-call-shaped array,
+or a degenerate payload. LightRAG then logs "Keyword extraction payload is not a
+JSON object: list" (operate.py:4958-4965), gets empty keyword lists, and answers
+with the canned no-context text for queries >= 50 chars or silently degrades to
+bare chunks for shorter ones (operate.py:4652-4660).
 
-This module lets the bridge produce and validate the keywords itself and pass
-them to /query/stream as hl_keywords / ll_keywords, which makes LightRAG skip
-its own extraction (operate.py ~4865-4866). Parsing is pure and I/O-free; the
-async client function never raises: the caller always gets a KeywordResult.
+This module lets the gateway produce and validate the keywords itself and pass
+them upstream as hl_keywords / ll_keywords, which makes LightRAG skip its own
+extraction - but only when at least one supplied list is NON-empty
+(operate.py:4866: ``if query_param.hl_keywords or query_param.ll_keywords``),
+which is why ``extract_keywords`` never hands back two empty lists.
+
+Scope (2026-12-03): the supply was originally wired into the Ollama bridge only,
+so every other door - the bearer ``/query`` door above all - kept letting
+LightRAG extract its own keywords and kept hitting the defect. ``prepare_keywords``
+and ``attach_keywords`` below are now the one rule all doors use; the switch is
+``BRIDGE_KEYWORD_SUPPLY`` (new alias ``KEYWORD_SUPPLY``, same setting).
+
+Parsing is pure and I/O-free; the async client function never raises: the caller
+always gets a KeywordResult.
 
 The prompt template below is copied verbatim from public LightRAG v1.5.7
 source, lightrag/prompt.py lines 484-516 (template) and 517-521 (examples).
@@ -100,6 +111,24 @@ REASON_UNEXPECTED = "unexpected_error"
 MAX_KEYWORD_CHARS = 80
 MAX_KEYWORD_WORDS = 8
 
+# What LightRAG's own request model accepts. A keyword longer than 512 chars or
+# a list longer than 64 items is a hard 422 on the retrieval, which is worse than
+# a truncated keyword: constants.py:604-605 (MAX_KEYWORDS_PER_LIST=64,
+# MAX_KEYWORD_CHARS=512) and api/routers/query_routes.py:97-107,177-186 in
+# lightrag_hku 1.5.7. The char cap here is deliberately below theirs.
+UPSTREAM_MAX_KEYWORD_ITEMS = 64
+UPSTREAM_MAX_KEYWORD_CHARS = 480
+
+# Cap on the origin-query seed keyword (see ``seed_origin_query``). LightRAG
+# allows 512; 200 is a whole question without letting one list item dominate the
+# joined keyword string LightRAG embeds.
+SEED_KEYWORD_MAX_CHARS = 200
+
+# The modes whose retrieval runs LightRAG's keyword extraction (operate.py:4642 in
+# kg_query). `naive` (naive_query) and `bypass` never call it, so supplying
+# keywords there would cost a model call for nothing.
+KEYWORD_RETRIEVAL_MODES = frozenset({"local", "global", "hybrid", "mix"})
+
 _TOOL_CALL_KEYS = {"name", "arguments", "function"}
 
 
@@ -110,6 +139,9 @@ class KeywordResult:
     source: str  # llm | llm_unwrapped | fallback | rejected | error
     attempts: int = 0
     failure_reasons: list = field(default_factory=list)
+    # True when the origin query had to be seeded into ll to make the payload
+    # suppress LightRAG's own extraction (see seed_origin_query).
+    seeded: bool = False
 
 
 def build_keyword_prompt(query: str, language: Optional[str] = None) -> str:
@@ -212,12 +244,61 @@ def _normalize_list(items, max_items: int):
     return out, None
 
 
+def _is_tool_call(element) -> bool:
+    return isinstance(element, dict) and bool(_TOOL_CALL_KEYS & set(element.keys()))
+
+
+def _has_keyword_keys(element) -> bool:
+    return isinstance(element, dict) and all(k in element for k in KEYWORD_KEYS)
+
+
+def _unwrap_list_payload(payload: list):
+    """Coerce a list-shaped keyword response into the object LightRAG wants.
+
+    Returns ``(object_or_None, reason_or_None)``.
+
+    oMLX wraps the object in a list in more than one shape: the object alone in a
+    one-element list, the object first in a longer list, and the object inside a
+    nested list. The first element carrying both keyword keys wins and the rest are
+    dropped - LightRAG's own parser accepts a single object and nothing else
+    (operate.py:4958-4965), so the real choice is between these keywords and no
+    keywords at all. A tool-call-shaped element is still rejected outright: it is
+    the shape where the model answered with a call instead of the JSON, and taking
+    keywords out of it would be inventing them.
+
+    Rejection reasons keep their issue-08 meanings: an empty or non-dict list is
+    ``REASON_ARRAY_NON_DICT``, a tool-call shape is ``REASON_TOOL_CALL``, and a
+    list of dicts where none carries the two keys stays ``REASON_ARRAY_MULTI``.
+    """
+    elements: list = []
+    for element in payload:            # one level of flattening: [[{...}]] -> [{...}]
+        if isinstance(element, list):
+            elements.extend(element)
+        else:
+            elements.append(element)
+    if not elements:
+        return None, REASON_ARRAY_NON_DICT
+    if any(_is_tool_call(element) for element in elements):
+        return None, REASON_TOOL_CALL
+    for element in elements:
+        if _has_keyword_keys(element):
+            return element, None
+    if len(elements) == 1 and isinstance(elements[0], dict):
+        # One wrapped object that is missing the keys: hand it back and let the key
+        # check name the failure (REASON_MISSING_KEYS), exactly as before.
+        return elements[0], None
+    if any(not isinstance(element, dict) for element in elements):
+        # [1], [1.0, 2.0, 3.0], ["x"], ... - degenerate numeric/string wrap
+        return None, REASON_ARRAY_NON_DICT
+    return None, REASON_ARRAY_MULTI
+
+
 def parse_keyword_payload(text, max_items: Optional[int] = None) -> KeywordResult:
     """Parse and validate one keyword response. Never raises.
 
-    Accepts: a dict with the two expected keys; a single-element list wrapping
-    such a dict (source ``llm_unwrapped``). Rejects everything else with typed
-    enum reasons (no payload text).
+    Accepts: a dict with the two expected keys; a list (also a nested one) that
+    contains such a dict, which is unwrapped and used (source ``llm_unwrapped``).
+    Rejects everything else with typed enum reasons (no payload text).
     """
     if max_items is None:
         max_items = _settings().bridge_keyword_max_items
@@ -231,17 +312,9 @@ def parse_keyword_payload(text, max_items: Optional[int] = None) -> KeywordResul
 
     source = "llm"
     if isinstance(payload, list):
-        if not payload:
-            return KeywordResult([], [], "rejected", 0, [REASON_ARRAY_NON_DICT])
-        for element in payload:
-            if isinstance(element, dict) and _TOOL_CALL_KEYS & set(element.keys()):
-                return KeywordResult([], [], "rejected", 0, [REASON_TOOL_CALL])
-        if not all(isinstance(element, dict) for element in payload):
-            # [1], [1.0, 2.0, 3.0], ["x"], ... - degenerate numeric/string wrap
-            return KeywordResult([], [], "rejected", 0, [REASON_ARRAY_NON_DICT])
-        if len(payload) > 1:
-            return KeywordResult([], [], "rejected", 0, [REASON_ARRAY_MULTI])
-        payload = payload[0]
+        payload, reject = _unwrap_list_payload(payload)
+        if payload is None:
+            return KeywordResult([], [], "rejected", 0, [reject])
         source = "llm_unwrapped"
     if not isinstance(payload, dict):
         return KeywordResult([], [], "rejected", 0, [REASON_NOT_OBJECT])
@@ -338,7 +411,82 @@ def fallback_keywords(query: str, max_items: Optional[int] = None):
     return dedupe(hl), dedupe(ll)
 
 
-# ── Async client (never raises) ────────────────────────────────────────────
+# ── What may be sent upstream ───────────────────────────────────────────────
+
+def clamp_for_upstream(hl: list, ll: list) -> tuple:
+    """Keep supplied keywords inside LightRAG's own request limits.
+
+    Over-long items are truncated, not dropped, and each list is capped at
+    ``UPSTREAM_MAX_KEYWORD_ITEMS``. A 422 from LightRAG's validators
+    (api/routers/query_routes.py:177-186) would fail the whole retrieval, so the
+    gateway clamps what it supplies instead of trusting its own producers
+    (``fallback_keywords`` in particular can hand back a long quoted phrase).
+    """
+    def one(items):
+        out: list = []
+        for item in items or []:
+            text = str(item).strip()
+            if not text:
+                continue
+            out.append(text[:UPSTREAM_MAX_KEYWORD_CHARS])
+            if len(out) >= UPSTREAM_MAX_KEYWORD_ITEMS:
+                break
+        return out
+
+    return one(hl), one(ll)
+
+
+def seed_origin_query(query: str) -> str:
+    """The user's own wording, whitespace-collapsed and capped, as one keyword.
+
+    This is LightRAG's own last resort - ``Forced low_level_keywords to origin
+    query`` (operate.py:4652-4657) - applied by the gateway instead, at every query
+    length rather than only under 50 characters (above that length LightRAG returns
+    the canned no-context answer, operate.py:4658-4660).
+    """
+    return " ".join((query or "").split())[:SEED_KEYWORD_MAX_CHARS]
+
+
+# ── The one rule every door uses ────────────────────────────────────────────
+
+def mode_uses_keyword_extraction(mode) -> bool:
+    """True when this retrieval mode makes LightRAG extract keywords itself."""
+    return str(mode or "") in KEYWORD_RETRIEVAL_MODES
+
+
+def attach_keywords(payload: dict, kw: Optional[KeywordResult]) -> bool:
+    """Write hl_keywords/ll_keywords onto a LightRAG retrieval payload.
+
+    Returns whether it attached. Only a usable result is attached: a rejected or
+    errored keyword step leaves the payload alone, which is the pre-issue-08
+    behaviour and never worse than it. ``extract_keywords`` guarantees the lists it
+    returns are not both empty, because LightRAG only skips its own extraction when
+    one of them is non-empty (operate.py:4866).
+    """
+    if kw is None or kw.source not in ("llm", "llm_unwrapped", "fallback"):
+        return False
+    payload["hl_keywords"] = list(kw.hl)
+    payload["ll_keywords"] = list(kw.ll)
+    return True
+
+
+async def prepare_keywords(query_text: str, *, mode: str,
+                           post: Optional[Callable[[dict, int], Awaitable[dict]]] = None):
+    """Run the keyword step for one retrieval pass, or say it must not run (None).
+
+    It must not run when the mechanism is off (``BRIDGE_KEYWORD_SUPPLY``) or when
+    the mode never makes LightRAG extract keywords (``naive``, ``bypass``): either
+    way the caller's payload stays exactly as it was. Never raises.
+    """
+    if not _settings().bridge_keyword_supply or not mode_uses_keyword_extraction(mode):
+        return None
+    try:
+        return await extract_keywords(query_text, post=post)
+    except Exception:  # noqa: BLE001 - by design; the caller keeps today's payload
+        return KeywordResult([], [], "error", 0, [REASON_UNEXPECTED])
+
+
+# ── Async client (never raises) ─────────────────────────────────────────────
 
 def _resolve_endpoint():
     base = (_settings().bridge_keyword_llm_base_url or _settings().llm_binding_host or "").rstrip("/")
@@ -403,8 +551,19 @@ async def extract_keywords(
         if result.source in ("llm", "llm_unwrapped"):
             result.attempts = attempts
             result.failure_reasons = reasons + result.failure_reasons
+            result.hl, result.ll = clamp_for_upstream(result.hl, result.ll)
             return result
         reasons.extend(result.failure_reasons)
 
     hl, ll = fallback_keywords(query)
-    return KeywordResult(hl, ll, "fallback", attempts, reasons)
+    seeded = False
+    if not hl and not ll:
+        # Never hand back two empty lists: LightRAG would extract the keywords
+        # itself again (operate.py:4866), which is the failure this module exists
+        # to prevent. Seeding the query keeps the skip condition satisfied.
+        seed = seed_origin_query(query)
+        if seed:
+            ll = [seed]
+            seeded = True
+    hl, ll = clamp_for_upstream(hl, ll)
+    return KeywordResult(hl, ll, "fallback", attempts, reasons, seeded)

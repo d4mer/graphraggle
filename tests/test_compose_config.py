@@ -251,5 +251,51 @@ class TestComposeConfig(unittest.TestCase):
         self.assertIn("lightrag_inputs/", lines)
 
 
+class TestLlmProfileOverlay(unittest.TestCase):
+    """The one-step LLM switch (docs/ops/llm-fallback-runbook.md).
+
+    Production's LLM is a shared model that has had outages, and the fallback is
+    qwen3.6-35b on macbookm1's oMLX. The switch is two env files plus one variable,
+    so these tests pin the three things that make it safe:
+
+    1. every LLM-consuming service loads `.env` FIRST and the profile second, because
+       in Compose the last env file wins for a repeated key;
+    2. the default profile (`.env.llm.sigma`) sets nothing, so the default mode is
+       exactly the configuration every measured run in docs/08 used, and a production
+       directory that has never heard of profiles keeps starting;
+    3. any other profile is gitignored, because it carries that host's key.
+    """
+
+    PROFILE_LINE = ".env.llm.${LLM_PROFILE:-sigma}"
+    SERVICES = ("lightrag-server", "gateway-api", "ingest-worker")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.compose = load_compose()
+        cls.services = cls.compose["services"]
+
+    def test_every_llm_service_loads_env_then_the_profile(self):
+        for name in self.SERVICES:
+            env_file = self.services[name].get("env_file")
+            self.assertEqual([str(item) for item in env_file], [".env", self.PROFILE_LINE],
+                             f"{name}: the profile must overlay .env, never be overridden by it")
+
+    def test_the_default_profile_file_is_committed_and_sets_nothing(self):
+        path = COMPOSE_PATH.parent / ".env.llm.sigma"
+        self.assertTrue(path.is_file(),
+                        "a missing default profile file makes every `compose up` fail")
+        assignments = [line for line in path.read_text(encoding="utf-8").splitlines()
+                       if line.strip() and not line.strip().startswith("#")]
+        self.assertEqual(assignments, [],
+                         "the sigma profile is the .env configuration itself; setting a key "
+                         "here would silently fork production's primary LLM")
+        self.assertIsNone(LITERAL_SECRET.search(path.read_text(encoding="utf-8")))
+
+    def test_gitignore_keeps_other_profiles_out_of_the_repo(self):
+        lines = [line.strip() for line in GITIGNORE_PATH.read_text(encoding="utf-8").splitlines()]
+        self.assertIn(".env.llm.*", lines, "a fallback profile carries that host's key")
+        self.assertIn("!.env.llm.sigma", lines, "the committed default must survive the ignore")
+
+
 if __name__ == "__main__":
     unittest.main()

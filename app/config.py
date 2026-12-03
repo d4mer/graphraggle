@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -382,11 +382,19 @@ class Settings(BaseSettings):
         default=False, alias="GRAPH_SYNTHESIS_REPLACE_ANSWER"
     )
 
-    # ── Issue-08 keyword fix: gateway supplies the bridge keywords ──────
-    # Master switch. Off means today's behaviour exactly (LightRAG extracts
-    # its own keywords). BRIDGE_KEYWORD_* names cannot collide with LightRAG
-    # variables (LightRAG's keyword call has no env knobs).
-    bridge_keyword_supply: bool = Field(default=True, alias="BRIDGE_KEYWORD_SUPPLY")
+    # ── Issue-08 keyword fix: gateway supplies the keywords ──────────────
+    # Master switch for the whole mechanism at EVERY door: the Ollama bridge,
+    # /v1/chat/completions, the bearer /query door and /generate-document
+    # (2026-12-03 - it used to be wired into the bridge only, which is why the
+    # 2026-12-02 A/B on the /query door still hit LightRAG's list-shaped keyword
+    # payloads). Off means today's behaviour exactly: LightRAG extracts its own
+    # keywords. BRIDGE_KEYWORD_* names cannot collide with LightRAG variables
+    # (LightRAG's keyword call has no env knobs). KEYWORD_SUPPLY is the same
+    # setting under a name that matches what it now covers; BRIDGE_KEYWORD_SUPPLY
+    # keeps working unchanged.
+    bridge_keyword_supply: bool = Field(
+        default=True, alias="BRIDGE_KEYWORD_SUPPLY",
+        validation_alias=AliasChoices("KEYWORD_SUPPLY", "BRIDGE_KEYWORD_SUPPLY"))
     # Extra attempts after the first rejected/failed keyword call.
     bridge_keyword_retries: int = Field(default=2, alias="BRIDGE_KEYWORD_RETRIES")
     bridge_keyword_timeout: int = Field(default=120, alias="BRIDGE_KEYWORD_TIMEOUT")
