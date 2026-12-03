@@ -1,0 +1,34 @@
+# Hermes: validate the LLM fallback build on stack2 (operator GO 2026-12-03)
+
+Stack2 only. Production untouched (record prod baseline ids/shas before, prove the diff is empty after, as in the A/B).
+
+## Why
+The 2026-12-02 A/B (scratch/llm-compare/SUMMARY.md) found qwen3.6-35b on macbookm1 at 81/100 vs sigma 85/100, mostly because ~2% of
+LightRAG's own keyword calls came back as a JSON list. Commit 8f557d0 (tag `llm-fallback-1`) makes the gateway supply checked keywords at
+every door, including the `/query` door the regression uses, and adds an LLM profile switch. Two questions to answer:
+1. Does the new code keep sigma where it was (no regression vs A's 85)? It changes production's query path too, so this matters most.
+2. Does the fallback now get close to sigma?
+
+## Code
+Bundle: ~/rag-project/llm-fallback-1.bundle, sha256 d123dadc5d343418d5652c0478fcd1da3e63f9ac1f6269f6ca24b8d94cd7a34b, single ref
+`refs/tags/llm-fallback-1` -> 8f557d0. Verify, clone to scratch/, check out the tag, build the gateway image as
+`local/rag-gateway:llm-fallback-1` from the tag only. Do not retag `:latest` or any tag production uses. Point only stack2's gateway-api2 at it;
+remember the image stack2 used before so you can restore it exactly.
+
+## Arms (one at a time, concurrency 1, same stack2 store 34/3, same probes/driver/judge as the A/B)
+- **S: new code + sigma.** Mix10 + the 100-probe regression. Check each response's `query_scope.keyword_step`: `supplied_passes == passes`.
+- **F: new code + qwen3.6-35b (macbookm1 oMLX, as Arm B).** Switch stack2's LLM the same way you did for Arm B (stack2 has its own compose and
+  .env; you do not need to adopt the profile mechanism there unless it is simpler). Mix10 + regression. Same keyword_step check, plus count
+  "Keyword extraction payload is not a JSON object" lines in lightrag-server2's log for F's window (expect ~0 for supplied passes).
+- Report alongside the old numbers: A (old code, sigma) 85, B (old code, qwen) 81, then S and F; latency p50/p95; keyword-step attempts and
+  failure reasons (counts only); extra LLM calls per query if visible.
+
+## Approvals and style
+- Every step is one short command running a script file under scratch/ (no inline payloads). Recreate stack2 only with the exact allowlisted
+  command. Whole-stack and production `compose up` forms are denied by design: do not rephrase around a deny. If something you need is
+  denied, stop and report.
+- I watch your pane for dialogs; still, design steps so a timed-out dialog cannot leave stack2 half-switched.
+
+## Finish
+Restore stack2 to its pre-run image and .env (byte-exact, cmp), recreate, health 200, store 34/3; prod diff empty. Release both endpoints.
+Deliverable: scratch/fallback-validate/SUMMARY.md (STATUS line 1) + dated section in your run report.
