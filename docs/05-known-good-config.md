@@ -45,17 +45,38 @@ Health check: `GET http://localhost:8020/health`. **Do not** use LightRAG's
 
 ## Validated Models
 
-The LLM, the embeddings model **and** the reranker are all served by the one
-**oMLX** server at `192.168.1.190:1234`. **(changed 2026-10-09)** Older docs put
-embeddings and reranking on a **different host**; that is wrong for production. The
-exact binding strings are in the production `.env` (not copied here).
+The embeddings model **and** the reranker are served by the **oMLX** server at
+`192.168.1.190:1234` (macbookm1). **(changed 2026-10-09)** Older docs put embeddings
+and reranking on a **different host**; that is wrong for production. The exact binding
+strings are in the production `.env` (not copied here).
 
-LLM:
+LLM: **(stale as of 2026-12-03 — read this before copying the block below)** production's
+answer model moved to **sigma qwen3.8-flash**, a shared model, and the values below are
+what production used when they were verified on 2026-10-09. `.env` is the source of truth
+for the current primary; the block below is now also, exactly, the **fallback** profile.
 
 ```bash
 LLM_MODEL=qwen3.6-35b          # served by oMLX as Qwen3.6-35B-A3B
 LLM_BINDING_HOST=http://192.168.1.190:1234/v1
 ```
+
+### LLM profiles: primary and fallback (2026-12-03)
+
+`compose.yml` loads `.env` and then `.env.llm.${LLM_PROFILE:-sigma}` for
+`lightrag-server`, `gateway-api` and `ingest-worker`, so the LLM can be switched and
+rolled back in one command each:
+
+```bash
+LLM_PROFILE=fallback docker compose up -d    # macbookm1 qwen3.6-35b takes the answers
+LLM_PROFILE=sigma    docker compose up -d    # back to .env, i.e. today's primary
+```
+
+`.env.llm.sigma` is committed and sets nothing, so the default is precisely the `.env`
+configuration. `.env.llm.fallback` is host-local and gitignored (it can carry that
+server's key). Setup, the `docker inspect` check for which profile is live, the
+verification and the known limit — **the fallback covers a sigma-side outage only,
+because macbookm1 also serves the embeddings and the reranker** — are in
+`docs/ops/llm-fallback-runbook.md`.
 
 Embeddings:
 
@@ -242,6 +263,21 @@ Gateway defaults that are **in force without being written in `.env`**:
 2. `BRIDGE_TASK_MAX_CHARS=0` — task-prompt cap **off** (packet-24, operator decision)
 3. `BRIDGE_REWRITE_SEED_LL` off (GRAG-41 seed not deployed)
 4. `BRIDGE_TASK_SHORTCIRCUIT` on (GRAG-12)
+5. `KEYWORD_SUPPLY` on — alias of `BRIDGE_KEYWORD_SUPPLY`, **one setting, both names**
+   (2026-12-03). The gateway extracts and validates query keywords itself and sends them
+   as `hl_keywords`/`ll_keywords`, so LightRAG skips its own keyword call — which matters
+   because an oMLX-served LLM answers that call with a JSON list about 2% of the time and
+   LightRAG then retrieves with empty keyword sets. Since 2026-12-03 this covers the
+   `local`/`global`/`hybrid`/`mix` retrievals at **every** door (Ollama bridge,
+   `/v1/chat/completions`, the bearer `/query` door including each multi-query rewrite and
+   the company-scoped pass, and `/generate-document`); it used to be the bridge only, which
+   is why the 2026-12-02 A/B still hit the defect. Cost: one LLM call per KG-mode
+   retrieval pass, so with `MULTI_QUERY_ENABLED=true` a weak question pays up to
+   `1 + MULTI_QUERY_REWRITE_COUNT` keyword calls before it is answered. `naive`/`bypass`
+   passes send nothing extra. Turn it off with `KEYWORD_SUPPLY=false` only to A/B the
+   mechanism; `query_scope.keyword_step` (and `keyword_passes` /
+   `keyword_supplied_passes` in the query log) says per request whether it ran and whether
+   it supplied.
 
 ## Settings Shipped Dark (default off, operator decision to enable)
 

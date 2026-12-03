@@ -3,7 +3,12 @@ services:
     image: ghcr.io/hkuds/lightrag:v1.5.7
     container_name: lightrag-server
     env_file:
+      # Order matters: the LAST file wins for a repeated key (Compose semantics), so
+      # `.env` holds the stack and the LLM profile overlays it. `LLM_PROFILE=sigma`
+      # (the default, and the committed file sets nothing) therefore means exactly
+      # today's behaviour. See docs/ops/llm-fallback-runbook.md.
       - .env
+      - .env.llm.${LLM_PROFILE:-sigma}
     environment:
       # INPUT_DIR MUST equal the --input-dir CLI argument below. LightRAG v1.5.7
       # writes uploads to the --input-dir argument but its parser looks for the
@@ -43,7 +48,10 @@ services:
       pull_policy: never
       container_name: rag-gateway-api
       env_file:
+        # Same two files, same order, so the gateway's keyword/rewrite calls follow the
+        # LLM the retrieval answers from (they fall back to LLM_BINDING_* / LLM_MODEL).
         - .env
+        - .env.llm.${LLM_PROFILE:-sigma}
       volumes:
         - ./source_docs:/app/source_docs
         - ./uploads:/app/uploads
@@ -69,7 +77,11 @@ services:
       pull_policy: never
       container_name: rag-ingest-worker
       env_file:
+        # The worker drives LightRAG's ingest, whose extraction calls use the same LLM
+        # binding; keeping the three services on one profile is what stops an ingest
+        # running on a different model than the answers.
         - .env
+        - .env.llm.${LLM_PROFILE:-sigma}
       command: ["python", "-m", "app.worker"]
       volumes:
         - ./source_docs:/app/source_docs

@@ -11,6 +11,12 @@ __pycache__/
 .venv/
 .env.local
 
+# LLM profile overlays (docs/ops/llm-fallback-runbook.md). `.env.llm.sigma` is
+# committed on purpose and sets nothing; any other profile file is host-local and
+# can carry an API key, so it never goes in the repo.
+.env.llm.*
+!.env.llm.sigma
+
 # Local stack runtime artifacts should stay outside this repo.
 lightrag_store/
 lightrag_inputs/
