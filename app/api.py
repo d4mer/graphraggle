@@ -47,7 +47,13 @@ from .observability import (
     new_request_id,
     start_bridge_log,
 )
-from .keywords import KeywordResult, extract_keywords
+from .keywords import (
+    KeywordResult,
+    attach_keywords,
+    extract_keywords,
+    mode_uses_keyword_extraction,
+    prepare_keywords,
+)
 from .openai_bridge import (
     OPENAI_BRIDGE_MODEL,
     chat_completion_body,
@@ -429,6 +435,7 @@ def _keyword_log_fields(kw: Any, kw_step_ms: int) -> dict[str, Any]:
             "keyword_hl_count": 0,
             "keyword_ll_count": 0,
             "keyword_step_ms": 0,
+            "keyword_seeded": False,
         }
     return {
         "keyword_source": kw.source,
@@ -437,6 +444,7 @@ def _keyword_log_fields(kw: Any, kw_step_ms: int) -> dict[str, Any]:
         "keyword_hl_count": len(kw.hl),
         "keyword_ll_count": len(kw.ll),
         "keyword_step_ms": kw_step_ms,
+        "keyword_seeded": bool(kw.seeded),
     }
 
 
@@ -569,9 +577,10 @@ async def answer_ollama_bridge_direct(payload: dict[str, Any], request_id: str |
             # request without supplied keywords - today's behaviour.
             kw = KeywordResult([], [], "error", 0, ["unexpected_error"])
         kw_step_ms = int(round((time.perf_counter() - kw_t0) * 1000))
-        if kw is not None and kw.source in ("llm", "llm_unwrapped", "fallback"):
-            bridge_payload["hl_keywords"] = kw.hl
-            bridge_payload["ll_keywords"] = kw.ll
+        # attach_keywords is the same rule the /query door uses (2026-12-03): one
+        # place decides what is usable, and a result whose lists are both empty
+        # cannot get here because extract_keywords seeds the query into ll.
+        attach_keywords(bridge_payload, kw)
 
     log_fields = start_bridge_log(
         request_id,
@@ -1469,9 +1478,48 @@ async def _query_core(req: QueryRequest, *, request_id: str, timer: StageTimer, 
     # Parse transcript keywords for multi-query trigger
     mq_transcript_keywords = parse_keywords_csv(settings.multi_query_transcript_keywords)
 
+    # ── Issue-08 keyword fix, extended to this door (2026-12-03) ────────────
+    # The gateway-side keyword step used to run on the Ollama bridge only, so every
+    # request through this door let LightRAG extract its own keywords again - and on
+    # an oMLX-served LLM about 2% of those calls come back as a JSON list, which
+    # LightRAG logs and drops (operate.py:4958-4965), emptying both keyword sets and
+    # degrading the answer (operate.py:4652-4660). That is the whole -4 of the
+    # 2026-12-02 qwen3.6-35b A/B. The keyword step is the same one call per retrieval
+    # pass that needs it, and only for the modes where LightRAG would extract
+    # (naive/bypass passes are left byte-for-byte as they were). Counts and enums go
+    # into query_scope['keyword_step']; keyword lists are never logged.
+    keyword_step: dict[str, Any] = {
+        "mode": retrieval_mode,
+        "extraction_expected": mode_uses_keyword_extraction(retrieval_mode),
+        "passes": 0,
+        "supplied_passes": 0,
+        "sources": [],
+        "attempts": 0,
+        "failure_reasons": [],
+        "seeded": False,
+    }
+
+    async def keywords_for(query_text: str) -> KeywordResult | None:
+        """One keyword step for one retrieval query. None when it must not run."""
+        started = time.perf_counter()
+        kw = await prepare_keywords(query_text, mode=retrieval_mode)
+        # Wall time goes to the stage timer, not to query_scope: the envelope must
+        # stay comparable between two identical requests (tests/test_grounding_gate.py
+        # diffs it key by key), and the cost of the step belongs in the log line.
+        timer.add("keyword_step", (time.perf_counter() - started) * 1000)
+        if kw is None:
+            return None
+        keyword_step["passes"] += 1
+        keyword_step["sources"].append(kw.source)
+        keyword_step["attempts"] += kw.attempts
+        keyword_step["failure_reasons"].extend(kw.failure_reasons)
+        keyword_step["seeded"] = keyword_step["seeded"] or bool(kw.seeded)
+        return kw
+
     async def execute_query_pass(
         mode: str,
         query_text: str,
+        keywords: KeywordResult | None = None,
     ) -> tuple[str, list[dict[str, Any]], dict[str, Any], dict[str, Any], str | None]:
         """Execute a single retrieval pass and return (answer, citations, query_scope, rerank_meta, weak_reason)."""
         payload: dict[str, Any] = {
@@ -1482,6 +1530,9 @@ async def _query_core(req: QueryRequest, *, request_id: str, timer: StageTimer, 
             "include_references": True,
             "include_chunk_content": True,
         }
+        if keywords is not None and mode_uses_keyword_extraction(mode) \
+                and attach_keywords(payload, keywords):
+            keyword_step["supplied_passes"] += 1
         # History keys are added only when present so the payload stays
         # byte-for-byte identical when no history is threaded. LightRAG
         # (v1.4.15 and v1.5.7) has no history_turns field; turn capping is
@@ -1554,12 +1605,21 @@ async def _query_core(req: QueryRequest, *, request_id: str, timer: StageTimer, 
     # unscoped retrieval would put the other companies' material straight back into the answer this
     # exists to keep out. The stages that ADD evidence (multi-query, naive fallback, graph
     # expansion) are skipped for the same reason, and say so in the log.
+    # One keyword step for the caller's own query, shared by whichever retrieval runs
+    # first: the company-scoped pass and the ordinary first pass ask the same query in
+    # the same mode, and the scoped pass degrades to the first pass when it declines.
+    retrieval_keywords = await keywords_for(req.query)
+
     scoped: ScopedPass | None = None
     if allowed_companies and settings.company_scope_enforcement == "retrieval":
         scoped_payload: dict[str, Any] = {"mode": retrieval_mode, "top_k": top_k,
                                           "chunk_top_k": chunk_top_k}
         if req.conversation_history:
             scoped_payload["conversation_history"] = req.conversation_history
+        # The scoped retrieval asks in `retrieval_mode`, so it needs the same
+        # protection; scoped_pass's own COMPANY_KEYWORD_HINT then appends the company
+        # names to these lists rather than starting from nothing.
+        attach_keywords(scoped_payload, retrieval_keywords)
         timer.start("scoped_pass")
         scoped = await company_scoped_pass(req.query, allowed_companies,
                                            payload_base=scoped_payload, client=client)
@@ -1573,7 +1633,8 @@ async def _query_core(req: QueryRequest, *, request_id: str, timer: StageTimer, 
     else:
         timer.start("first_pass")
         try:
-            answer, all_citations, _, _, first_weak_reason = await execute_query_pass(retrieval_mode, req.query)
+            answer, all_citations, _, _, first_weak_reason = await execute_query_pass(
+                retrieval_mode, req.query, retrieval_keywords)
         except Exception as exc:
             # A scoped pass that could not generate has already degraded to this path. If THIS path fails
             # too, the caller still gets a served request with the honest decline, not a 500 - but only for
@@ -1631,7 +1692,11 @@ async def _query_core(req: QueryRequest, *, request_id: str, timer: StageTimer, 
             # Retrieve citations for each rewrite
             for rw_query in rewrites:
                 try:
-                    _, rw_citations, _, _, _ = await execute_query_pass(retrieval_mode, rw_query)
+                    # A rewrite is a different query, so it gets its own keyword step:
+                    # keywords extracted from the original question would retrieve for
+                    # the wrong text.
+                    _, rw_citations, _, _, _ = await execute_query_pass(
+                        retrieval_mode, rw_query, await keywords_for(rw_query))
                     groups.append(rw_citations)
                 except Exception:
                     mq_error = "rewrite_retrieval_failed"
@@ -1857,6 +1922,14 @@ async def _query_core(req: QueryRequest, *, request_id: str, timer: StageTimer, 
         )
     )
     query_scope["graph_native_route"] = graph_native_route
+
+    if mode_uses_keyword_extraction(retrieval_mode):
+        # Only for the modes where LightRAG would extract keywords itself, so a
+        # naive/bypass envelope keeps the keys it had. `supplied_passes` < `passes`
+        # means a keyword step ran but its result was not usable, and that pass went
+        # upstream with LightRAG extracting its own keywords - the failure mode this
+        # block exists to make visible.
+        query_scope["keyword_step"] = keyword_step
 
     combined_evidence = fuse_graph_and_vector_evidence(final_citations, graph_evidence)
 

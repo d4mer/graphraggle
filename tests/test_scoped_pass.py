@@ -44,6 +44,7 @@ import app.observability
 import app.document_identity as document_identity
 import app.scoped_pass as scoped_pass
 import app.state_store as state_store
+from app.keywords import KeywordResult
 from app.models import QueryRequest
 
 NW = "Northwind Chemicals"
@@ -57,6 +58,18 @@ CP_CHUNK = "Contoso lead times fell by one day in Q3."
 
 def _run(coro):
     return asyncio.run(coro)
+
+
+def _stub_keywords(result: KeywordResult):
+    """Stand in for the gateway keyword step with a fixed, already-validated result.
+
+    The door tests are about the retrieval payloads; the keyword parsing itself is
+    covered in tests/test_keywords.py, and its LLM call must never run here.
+    """
+    async def _prepare(query_text: str, *, mode: str, post=None):
+        return result
+
+    return _prepare
 
 
 def _ref(index: str, path: str, chunks: list[str] | None) -> dict:
@@ -1455,8 +1468,18 @@ class TestNoCompanyNamedNeverRunsThePass(_TempStore, _PipelineSettings):
     """The lead's question: with enforcement=retrieval and no company in the question, nothing changes."""
 
     def test_the_request_is_the_ordinary_one_down_to_the_payload_bytes(self):
+        """Nothing company-scoping runs - and the ONLY addition is the keyword supply.
+
+        2026-12-03: this door is a KG-mode door, so it now supplies validated
+        keywords like the bridge always has (the A/B defect lived here). Everything
+        else about the request is still byte-identical.
+        """
         client = FakeLightRAG([_ref("1", NW_PATH, [NW_CHUNK]), _ref("2", CP_PATH, [CP_CHUNK])])
-        with patch.object(api.settings, "company_from_question", True),                 patch.object(api.settings, "company_scope_enforcement", "retrieval"),                 patch.object(api, "client", client):
+        keywords = KeywordResult(["cutover freeze"], ["freeze window"], "llm", 1, [])
+        with patch.object(api.settings, "company_from_question", True), \
+                patch.object(api.settings, "company_scope_enforcement", "retrieval"), \
+                patch.object(api, "client", client), \
+                patch.object(api, "prepare_keywords", _stub_keywords(keywords)):
             envelope = _run(api._query_core(
                 QueryRequest(query="what was the cutover freeze window?"),
                 request_id="req-n1", timer=api.StageTimer(), t_start=0.0))
@@ -1466,7 +1489,9 @@ class TestNoCompanyNamedNeverRunsThePass(_TempStore, _PipelineSettings):
         self.assertEqual(payload, {"query": "what was the cutover freeze window?", "mode": "mix",
                                    "top_k": defaults.top_k,
                                    "chunk_top_k": api.settings.chunk_top_k,
-                                   "include_references": True, "include_chunk_content": True})
+                                   "include_references": True, "include_chunk_content": True,
+                                   "hl_keywords": ["cutover freeze"],
+                                   "ll_keywords": ["freeze window"]})
         data = envelope.data if isinstance(envelope.data, dict) else envelope.data.model_dump()
         self.assertEqual(data["answer"], "the unscoped draft answer")
         self.assertNotIn("scoped_pass", data["query_scope"])

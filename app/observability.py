@@ -38,6 +38,8 @@ Bridge field meanings:
 ``keyword_failure_reasons``  enum strings only, never payload or query text
 ``keyword_hl_count`` / ``keyword_ll_count``  supplied keyword list sizes
 ``keyword_step_ms``    wall time of the whole keyword step
+``keyword_seeded``     the origin query had to be seeded into the low-level list to
+                       make the payload suppress LightRAG's own keyword extraction
 ``honest_failure``     user saw the explicit keyword-failure message instead
                        of a canned or blank answer
 ``rewrite_source``     standalone-query rewrite outcome: rewritten |
@@ -118,6 +120,14 @@ class StageTimer:
         if t0 is not None:
             self.elapsed_ms[name] = int(round((time.perf_counter() - t0) * 1000))
 
+    def add(self, name: str, elapsed_ms: int) -> None:
+        """Accumulate time for a stage that runs several times in one request.
+
+        The keyword step runs once per retrieval pass, so a start/stop pair would
+        report only the last one (2026-12-03, keyword supply on the /query door).
+        """
+        self.elapsed_ms[name] = int(self.elapsed_ms.get(name, 0)) + int(round(elapsed_ms))
+
     def total_ms(self, started: float) -> int:
         return int(round((time.perf_counter() - started) * 1000))
 
@@ -196,6 +206,7 @@ def emit_bridge_log(
     keyword_hl_count: int = 0,
     keyword_ll_count: int = 0,
     keyword_step_ms: int = 0,
+    keyword_seeded: bool = False,
     rewrite_source: str = "off",
     rewrite_attempts: int = 0,
     rewrite_failure_reasons: Optional[list] = None,
@@ -241,6 +252,7 @@ def emit_bridge_log(
                 "keyword_hl_count": keyword_hl_count,
                 "keyword_ll_count": keyword_ll_count,
                 "keyword_step_ms": keyword_step_ms,
+                "keyword_seeded": bool(keyword_seeded),
                 # GRAG-41 rewrite step: counts/enums/ratio only - the
                 # rewritten query, conversation and prompt are never logged.
                 "rewrite_source": rewrite_source,
@@ -317,6 +329,7 @@ def emit_query_log(
         grounding = query_scope.get("grounding") or {}
         scoped = query_scope.get("scoped_pass") or {}
         company_scope = query_scope.get("company_scope") or {}
+        keywords = query_scope.get("keyword_step") or {}
         line = {
             "request_id": request_id,
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -344,6 +357,15 @@ def emit_query_log(
             "graph_seed_labels": query_scope.get("graph_native_seed_labels"),
             "graph_synthesis_applied": query_scope.get("graph_synthesis_applied"),
             "graph_synthesis_error": query_scope.get("graph_synthesis_error"),
+            # Issue-08 keyword supply on this door (2026-12-03). Counts and enum strings
+            # only, never keyword text: `keyword_supplied_passes` below `keyword_passes`
+            # is the number that says a pass went upstream and let LightRAG extract its own
+            # keywords, which is the failure the 2026-12-02 A/B measured.
+            "keyword_passes": keywords.get("passes"),
+            "keyword_supplied_passes": keywords.get("supplied_passes"),
+            "keyword_sources": keywords.get("sources"),
+            "keyword_failure_reasons": keywords.get("failure_reasons"),
+            "keyword_seeded": keywords.get("seeded"),
             "rerank_applied": query_scope.get("rerank_applied"),
             "rerank_error": query_scope.get("rerank_error"),
             "rerank_input_count": query_scope.get("rerank_input_count"),

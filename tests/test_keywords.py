@@ -14,10 +14,18 @@ from app.keywords import (
     REASON_THOUGHT_DUMP,
     REASON_TOOL_CALL,
     REASON_WRONG_TYPES,
+    UPSTREAM_MAX_KEYWORD_CHARS,
+    UPSTREAM_MAX_KEYWORD_ITEMS,
+    KeywordResult,
+    attach_keywords,
     build_keyword_prompt,
+    clamp_for_upstream,
     extract_keywords,
     fallback_keywords,
+    mode_uses_keyword_extraction,
     parse_keyword_payload,
+    prepare_keywords,
+    seed_origin_query,
 )
 
 OPEN_T = "<" + "think" + ">"
@@ -107,6 +115,31 @@ class TestParseHappyPath(SettingsMixin):
         self.assertEqual(r.hl, ["a"])
         self.assertEqual(r.ll, ["b"])
 
+    # The 2026-12-02 qwen3.6-35b A/B produced list-shaped payloads that are
+    # recoverable and used to be thrown away (the caller then fell back to query
+    # terms). Accepting them is the widening the brief asked for; LightRAG itself
+    # still gets no second chance because these lists never reach it.
+    def test_first_object_with_the_keys_wins_even_when_not_first(self):
+        r = parse_keyword_payload(
+            '[{"note": "thinking"}, '
+            '{"high_level_keywords": ["a"], "low_level_keywords": ["b"]}]')
+        self.assertEqual(r.source, "llm_unwrapped")
+        self.assertEqual(r.hl, ["a"])
+        self.assertEqual(r.ll, ["b"])
+
+    def test_two_objects_with_the_keys_uses_the_first(self):
+        r = parse_keyword_payload(
+            '[{"high_level_keywords": [], "low_level_keywords": ["a"]},'
+            ' {"high_level_keywords": [], "low_level_keywords": ["b"]}]')
+        self.assertEqual(r.source, "llm_unwrapped")
+        self.assertEqual(r.ll, ["a"], "the rest of the list is dropped, not merged")
+
+    def test_nested_list_is_flattened_one_level(self):
+        r = parse_keyword_payload(
+            '[[{"high_level_keywords": ["a"], "low_level_keywords": ["b"]}]]')
+        self.assertEqual(r.source, "llm_unwrapped")
+        self.assertEqual(r.hl, ["a"])
+
 
 class TestParseRejections(SettingsMixin):
     def test_tool_call_array(self):
@@ -114,11 +147,19 @@ class TestParseRejections(SettingsMixin):
         self.assertEqual(r.source, "rejected")
         self.assertIn(REASON_TOOL_CALL, r.failure_reasons)
 
-    def test_two_element_array(self):
-        r = parse_keyword_payload(
-            '[{"high_level_keywords": [], "low_level_keywords": ["a"]},'
-            ' {"high_level_keywords": [], "low_level_keywords": ["b"]}]')
+    def test_two_element_array_without_the_keys_still_rejected(self):
+        # Widen the coercion, do not remove it: a list of objects that carry no
+        # keyword keys at all is not a keyword answer.
+        r = parse_keyword_payload('[{"role": "assistant"}, {"content": "x"}]')
+        self.assertEqual(r.source, "rejected")
         self.assertIn(REASON_ARRAY_MULTI, r.failure_reasons)
+
+    def test_tool_call_shape_wins_over_a_later_object_with_the_keys(self):
+        r = parse_keyword_payload(
+            '[{"name": "default", "arguments": {}},'
+            ' {"high_level_keywords": ["a"], "low_level_keywords": ["b"]}]')
+        self.assertEqual(r.source, "rejected")
+        self.assertIn(REASON_TOOL_CALL, r.failure_reasons)
 
     def test_number_array(self):
         r = parse_keyword_payload("[1]")
@@ -220,6 +261,128 @@ class TestRetryAndFallback(SettingsMixin):
         r = _run_async(extract_keywords("hello there", post=self._poster(["[1]"])))
         self.assertEqual(r.source, "fallback")
         self.assertEqual(r.attempts, 1)
+
+
+class TestUpstreamLimits(SettingsMixin):
+    """What may be sent upstream at all (LightRAG's own validators reject more)."""
+
+    def test_long_keyword_is_truncated_not_dropped(self):
+        long_item = "k" * (UPSTREAM_MAX_KEYWORD_CHARS + 200)
+        hl, ll = clamp_for_upstream([long_item], ["ok"])
+        self.assertEqual(len(hl[0]), UPSTREAM_MAX_KEYWORD_CHARS)
+        self.assertEqual(ll, ["ok"])
+
+    def test_list_is_capped(self):
+        hl, _ll = clamp_for_upstream([f"k{i}" for i in range(UPSTREAM_MAX_KEYWORD_ITEMS + 10)], [])
+        self.assertEqual(len(hl), UPSTREAM_MAX_KEYWORD_ITEMS)
+
+    def test_seed_collapses_whitespace_and_caps(self):
+        seed = seed_origin_query("what   did\n the " + "x" * 400 + "  say?")
+        self.assertTrue(seed.startswith("what did the x"))
+        self.assertEqual(len(seed), 200)
+        self.assertNotIn("\n", seed)
+
+
+class TestSuppressionRule(SettingsMixin):
+    """LightRAG skips its own extraction only when a supplied list is non-empty.
+
+    operate.py:4866 is `if query_param.hl_keywords or query_param.ll_keywords`, so a
+    payload with two empty lists hands extraction back to the LLM - the exact
+    failure this module exists to prevent. Nothing here may send that.
+    """
+
+    def test_extract_keywords_never_returns_two_empty_lists(self):
+        async def post(body, timeout):
+            raise RuntimeError("no endpoint configured")
+
+        # a query made only of stopword-ish tokens: fallback_keywords finds nothing
+        # 11 words, every one of them a stopword: no hl terms, and too long for the
+        # whole-query ll term, so fallback alone would hand extraction back to the LLM.
+        result = _run_async(extract_keywords(
+            "is it what it is or is it not what it is", post=post))
+        self.assertEqual(result.source, "fallback")
+        self.assertTrue(result.hl or result.ll, "the payload must still suppress extraction")
+        self.assertTrue(result.seeded)
+        self.assertEqual(result.ll, ["is it what it is or is it not what it is"])
+
+    def test_fallback_that_found_terms_is_not_seeded(self):
+        async def post(body, timeout):
+            raise RuntimeError("no endpoint configured")
+
+        result = _run_async(extract_keywords("What did Northwind report for Q3?", post=post))
+        self.assertEqual(result.source, "fallback")
+        self.assertFalse(result.seeded)
+
+    def test_attach_writes_both_lists(self):
+        payload: dict = {"query": "q"}
+        self.assertTrue(attach_keywords(payload, KeywordResult(["a"], [], "llm", 1, [])))
+        self.assertEqual(payload["hl_keywords"], ["a"])
+        self.assertEqual(payload["ll_keywords"], [])
+
+    def test_attach_leaves_payload_alone_for_unusable_results(self):
+        for kw in (None, KeywordResult([], [], "rejected", 2, ["no_json_found"]),
+                   KeywordResult([], [], "error", 0, ["unexpected_error"])):
+            payload: dict = {"query": "q"}
+            self.assertFalse(attach_keywords(payload, kw))
+            self.assertEqual(payload, {"query": "q"},
+                             "an unusable step must not change the payload at all")
+
+    def test_attach_copies_the_lists(self):
+        kw = KeywordResult(["a"], ["b"], "llm", 1, [])
+        payload: dict = {}
+        attach_keywords(payload, kw)
+        payload["hl_keywords"].append("mutated")
+        self.assertEqual(kw.hl, ["a"])
+
+    def test_only_kg_modes_expect_extraction(self):
+        for mode in ("local", "global", "hybrid", "mix"):
+            self.assertTrue(mode_uses_keyword_extraction(mode), mode)
+        for mode in ("naive", "bypass", "", None):
+            self.assertFalse(mode_uses_keyword_extraction(mode), mode)
+
+
+class TestPrepareKeywords(SettingsMixin):
+    """The single entry point every door uses, including its off switches."""
+
+    def test_off_setting_runs_nothing(self):
+        from unittest.mock import patch
+
+        from app.config import settings
+
+        patch.object(settings, "bridge_keyword_supply", False).start()
+        self.addCleanup(patch.stopall)
+
+        async def post(body, timeout):  # pragma: no cover - must not be reached
+            raise AssertionError("the keyword step must not run when it is off")
+
+        self.assertIsNone(_run_async(prepare_keywords("what is eCommit?", mode="mix",
+                                                      post=post)))
+
+    def test_naive_and_bypass_passes_run_nothing(self):
+        async def post(body, timeout):  # pragma: no cover - must not be reached
+            raise AssertionError("naive/bypass retrieval never extracts keywords")
+
+        for mode in ("naive", "bypass"):
+            self.assertIsNone(_run_async(prepare_keywords("what is eCommit?", mode=mode,
+                                                          post=post)))
+
+    def test_a_raising_keyword_call_becomes_an_error_result_not_an_exception(self):
+        async def post(body, timeout):
+            raise RuntimeError("boom")
+
+        async def broken_extract(query, *, post=None):
+            raise RuntimeError("unexpected")
+
+        import app.keywords as keywords
+
+        original = keywords.extract_keywords
+        keywords.extract_keywords = broken_extract
+        try:
+            result = _run_async(prepare_keywords("what is eCommit?", mode="mix", post=post))
+        finally:
+            keywords.extract_keywords = original
+        self.assertEqual(result.source, "error")
+        self.assertEqual(result.failure_reasons, ["unexpected_error"])
 
 
 class TestFallbackExtractor(SettingsMixin):

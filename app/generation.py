@@ -1,3 +1,4 @@
+from .keywords import attach_keywords, prepare_keywords
 from .lightrag_client import client
 
 
@@ -13,15 +14,18 @@ PROMPTS = {
 
 
 async def generate_document(query: str, document_type: str) -> dict:
-    retrieval = await client.post_json(
-        "/query",
-        {
-            "query": query,
-            "mode": "hybrid",
-            "include_references": True,
-            "include_chunk_content": True,
-        },
-    )
+    # Issue-08 keyword fix, third door (2026-12-03): this retrieval asks in `hybrid`,
+    # which is a mode where LightRAG extracts keywords itself, so it needs the same
+    # gateway-supplied keywords as the bridge and the /query door. The generation call
+    # below stays in `bypass` mode and needs none.
+    retrieval_payload: dict = {
+        "query": query,
+        "mode": "hybrid",
+        "include_references": True,
+        "include_chunk_content": True,
+    }
+    attach_keywords(retrieval_payload, await prepare_keywords(query, mode="hybrid"))
+    retrieval = await client.post_json("/query", retrieval_payload)
     references = retrieval.get("references", [])
     context_parts: list[str] = []
     for ref in references:
