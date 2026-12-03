@@ -14,6 +14,10 @@ Last updated: 2026-11-28 (addendum on top of the 2026-10-31 body below, which is
   Ollama bridge; worker finds the bypass).
 - 2026-12-02/03 Hermes approvals: allowlist live (heredoc key, exact stack2 compose, python3 scratch glob; hot-syncs, no restart). `compose up`
   of prod services was never gated; briefs/hermes-deny-prod-compose-up.md closes it. Write Hermes briefs as script-file steps.
+- 2026-12-03 DENY live: approvals.deny 22 globs hard-block prod `docker compose up` (Hermes has no ASK rule type). EVERY prod deploy brief
+  must include the lift window from Thinkpad docs/ops/prod-deploy-deny-window.md (snapshot+unset, deploy, restore from
+  scratch/approval-allowlist/deny.rules.json, re-verify). Known open form: `docker compose -f <file> up -d` with no service names.
+  Globs also deny commands that merely mention `up ... <prod-service>`; Hermes edits the ruleset via files, not inline text.
 - (superseded) PENDING: Hermes stack2 LLM A/B (briefs/hermes-stack2-llm-compare.md, qwen3.6-35b macbookm1 vs flash-next sigma). Hermes ran only response_format probes,
   was told STOP, and is standing by for the operator's go. Nothing running; prod untouched.
 - master == origin/master at session start (0 0).
