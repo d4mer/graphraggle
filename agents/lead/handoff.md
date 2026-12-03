@@ -8,7 +8,13 @@ Last updated: 2026-11-28 (addendum on top of the 2026-10-31 body below, which is
 - 2026-11-25 LLM swap to delta qwen3.8-flash-next ROLLED BACK (ft serve lacks response_format). Prod LLM stays sigma qwen3.8-flash.
 - 2026-11-27 sushi trial on stack2 aborted (too slow, p50 ~7 min); macbookm1 sushi deployment reversed, omlx primary again (Prism decisions/).
 - 2026-11-27 incident recovery done (backup prod-store-20261127T160735Z + deltahome, 12 failed batch entries cleared, 15/15 resubmitted).
-- PENDING: Hermes stack2 LLM A/B (briefs/hermes-stack2-llm-compare.md, qwen3.6-35b macbookm1 vs flash-next sigma). Hermes ran only response_format probes,
+- 2026-12-03 CLOSED: stack2 LLM A/B (Hermes scratch/llm-compare/SUMMARY.md). Sigma flash-next stays prod LLM: regress 85 vs 81, better tails.
+  qwen3.6-35b@macbookm1 ~2% list-shaped keyword payloads -> empty keywords; same host as prod embed+rerank (correlated failure). Operator
+  wants it as a sigma-outage FALLBACK: briefs/worker-llm-fallback-macbookm1.md (app/keywords.py issue-08 already handles this shape on the
+  Ollama bridge; worker finds the bypass).
+- 2026-12-02/03 Hermes approvals: allowlist live (heredoc key, exact stack2 compose, python3 scratch glob; hot-syncs, no restart). `compose up`
+  of prod services was never gated; briefs/hermes-deny-prod-compose-up.md closes it. Write Hermes briefs as script-file steps.
+- (superseded) PENDING: Hermes stack2 LLM A/B (briefs/hermes-stack2-llm-compare.md, qwen3.6-35b macbookm1 vs flash-next sigma). Hermes ran only response_format probes,
   was told STOP, and is standing by for the operator's go. Nothing running; prod untouched.
 - master == origin/master at session start (0 0).
 
