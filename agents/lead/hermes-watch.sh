@@ -11,7 +11,7 @@ while true; do
   out=$(ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" "
     cd ~/rag-project
     for f in $REPORTS; do printf 'R\t%s\t%s\n' \"\$f\" \"\$(head -1 \$f 2>/dev/null | cut -c1-160)\"; done
-    printf 'J\t%s\n' \"\$(pgrep -af 'scratch/.*\\.(sh|py)|regress|chain_' | grep -v pgrep | awk '{print \$NF}' | sort | tr '\n' ' ')\"
+    printf 'J\t%s\n' \"\$(pgrep -af 'scratch/.*\\.(sh|py)|regress|chain_' | grep -v pgrep | awk '{print \$NF}' | grep -v '^\\\$' | sort | tr '\n' ' ')\"
     tmux capture-pane -p -t $PANE | sed 's/^/P\t/'
   " 2>/dev/null) || { down=$((down+1)); [ $down -eq 3 ] && echo "WATCH: Thinkpad unreachable over ssh (3 tries)"; sleep 60; continue; }
   down=0

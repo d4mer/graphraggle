@@ -24,6 +24,13 @@ Last updated: 2026-11-28 (addendum on top of the 2026-10-31 body below, which is
   with the deny lift window. Risk: macbookm1 then carries LLM + embed + rerank (single host for the whole query path).
 - 2026-12-04 OPERATOR GO: PROD LLM -> qwen4-35b NOW, regardless of the validation (briefs/hermes-prod-llm-qwen4.md: .env LLM keys
   only, deny window, recreate lightrag-server/rag-gateway-api/ingest-worker). Latency is never a criterion (memory).
+- 2026-12-04 DONE: prod on qwen4-35b (scratch/prod-qwen4/REPORT.md APPLIED) + profile overlay deployed (scratch/prod-profiles/REPORT.md
+  APPLIED; master 119f75e; `LLM_PROFILE=sigma docker compose up -d` = fallback, host-local .env.llm.sigma). Prod gateway still
+  structure-cutover-12 (keyword-supply-at-every-door code NOT deployed). Stack2 S-gw (sigma, new code, gateway door): 91/100.
+  ON HOLD (operator): stack2 F arms; nothing to macbookm1 beyond normal prod use until the operator finishes deprecating
+  multilingual-e5 on macbookm1 (not ours; 11 calls/day from macbookm1 itself) and says continue. Re-plan qwen4 measurement as a small
+  sequential sample or none (memory macbookm1-limited-capacity). Stack2 still on llm-fallback-1 image + sigma; restore pending.
+  Open ideas for operator: EMBEDDING timeout 60 s fails under load; oMLX 409 "busy" -> gateway retry? Watcher: agents/lead/hermes-watch.sh.
 - (superseded) PENDING: Hermes stack2 LLM A/B (briefs/hermes-stack2-llm-compare.md, qwen3.6-35b macbookm1 vs flash-next sigma). Hermes ran only response_format probes,
   was told STOP, and is standing by for the operator's go. Nothing running; prod untouched.
 - master == origin/master at session start (0 0).
