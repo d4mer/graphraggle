@@ -43,8 +43,9 @@ remember the image stack2 used before so you can restore it exactly.
   In F-raw, count "Keyword extraction payload is not a JSON object" lines (qwen4's own list-payload rate).
 - Script-file steps only; the stop/deny rules above still apply.
 - Purpose change (operator, 2026-12-04, later): qwen4-35b is meant to become the PRIMARY LLM, sigma the fallback. Runs are unchanged;
-  S-gw vs F-gw is now the go/no-go for primary. Report latency p50/p95 per arm prominently (macbookm1 serves LLM + embed + rerank in
-  F, so contention shows there), plus any oMLX errors/timeouts in F's window.
+  S-gw vs F-gw is now the go/no-go for primary, on answer quality and errors only. Latency is NOT a criterion (operator: slow is fine,
+  we wait). No per-probe time caps that halt or skip: wait for every answer; only a real error (HTTP 5xx, connection refused, health
+  failure) counts as a failure. Report any oMLX errors in F's window.
 
 ## Finish
 Restore stack2 to its pre-run image and .env (byte-exact, cmp), recreate, health 200, store 34/3; prod diff empty. Release both endpoints.
