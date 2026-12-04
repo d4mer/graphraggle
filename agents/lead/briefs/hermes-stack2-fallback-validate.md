@@ -29,6 +29,20 @@ remember the image stack2 used before so you can restore it exactly.
   denied, stop and report.
 - I watch your pane for dialogs; still, design steps so a timed-out dialog cannot leave stack2 half-switched.
 
+## Amendment 2026-12-04 (lead, after your scorer diagnosis; operator change)
+- **Fallback model is now `qwen4-35b`** on macbookm1 oMLX (served now, listed in /v1/models; not `qwen4-35b-ab`). It replaces
+  qwen3.6-35b in Arm F. qwen3.6-35b is no longer tested.
+- Before F: 5-call probe of qwen4-35b like Arm B's (response_format json_object accepted? valid object? reasoning_content
+  present? latency). If json_object is rejected, stop and report.
+- Scorer: fix regress_gw's extractor to walk nested evidence (combined_evidence is a list of dicts with nested content). Check it on
+  your 3 diag probes (dev02 must score OK) before any arm.
+- Door and budgets: keep the gateway door as-is (no top_k/chunk_top_k override; that is what the code ships with). S vs F on the
+  gateway door is the comparison that counts. Do not compare S to A's 85 directly.
+- Runs, in order, each 100 probes, concurrency 1: **S-gw** (sigma, gateway door), **F-gw** (qwen4-35b, gateway door), then **F-raw**
+  (qwen4-35b, raw :9622 with armA_regress unchanged) so qwen4 is comparable to A 85 / B 81 on the same raw basis. Mix10 for F as well.
+  In F-raw, count "Keyword extraction payload is not a JSON object" lines (qwen4's own list-payload rate).
+- Script-file steps only; the stop/deny rules above still apply.
+
 ## Finish
 Restore stack2 to its pre-run image and .env (byte-exact, cmp), recreate, health 200, store 34/3; prod diff empty. Release both endpoints.
 Deliverable: scratch/fallback-validate/SUMMARY.md (STATUS line 1) + dated section in your run report.
