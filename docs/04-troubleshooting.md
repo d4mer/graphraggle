@@ -282,7 +282,7 @@ curl -s -X POST localhost:8020/query -H "Authorization: Bearer $RAG_API_KEY" \
 
 `supplied_passes` must equal `passes`. If it does not, `KEYWORD_SUPPLY` is off, or
 `keyword_failure_reasons` in the query log names why the gateway's own keyword answer was
-rejected. Full background and the LLM switch: `docs/ops/llm-fallback-runbook.md`.
+rejected. Full background and the LLM switch: `docs/ops/llm-profiles-runbook.md`.
 
 ## Document is ingested but `query_ready` is false
 
