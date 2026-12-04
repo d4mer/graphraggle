@@ -18,6 +18,10 @@ Last updated: 2026-11-28 (addendum on top of the 2026-10-31 body below, which is
   must include the lift window from Thinkpad docs/ops/prod-deploy-deny-window.md (snapshot+unset, deploy, restore from
   scratch/approval-allowlist/deny.rules.json, re-verify). Known open form: `docker compose -f <file> up -d` with no service names.
   Globs also deny commands that merely mention `up ... <prod-service>`; Hermes edits the ruleset via files, not inline text.
+- 2026-12-04 OPERATOR: qwen4-35b (macbookm1 oMLX) replaces qwen3.6-35b and is to be the PRIMARY LLM; sigma becomes the fallback.
+  Pending: Hermes stack2 validation (brief hermes-stack2-fallback-validate.md, amendment 12-04: fixed scorer, S-gw / F-gw / F-raw).
+  After it passes: worker flips the profile default (primary = qwen4, fallback = sigma) + runbook/docs; prod deploy is a separate GO
+  with the deny lift window. Risk: macbookm1 then carries LLM + embed + rerank (single host for the whole query path).
 - (superseded) PENDING: Hermes stack2 LLM A/B (briefs/hermes-stack2-llm-compare.md, qwen3.6-35b macbookm1 vs flash-next sigma). Hermes ran only response_format probes,
   was told STOP, and is standing by for the operator's go. Nothing running; prod untouched.
 - master == origin/master at session start (0 0).

@@ -42,6 +42,9 @@ remember the image stack2 used before so you can restore it exactly.
   (qwen4-35b, raw :9622 with armA_regress unchanged) so qwen4 is comparable to A 85 / B 81 on the same raw basis. Mix10 for F as well.
   In F-raw, count "Keyword extraction payload is not a JSON object" lines (qwen4's own list-payload rate).
 - Script-file steps only; the stop/deny rules above still apply.
+- Purpose change (operator, 2026-12-04, later): qwen4-35b is meant to become the PRIMARY LLM, sigma the fallback. Runs are unchanged;
+  S-gw vs F-gw is now the go/no-go for primary. Report latency p50/p95 per arm prominently (macbookm1 serves LLM + embed + rerank in
+  F, so contention shows there), plus any oMLX errors/timeouts in F's window.
 
 ## Finish
 Restore stack2 to its pre-run image and .env (byte-exact, cmp), recreate, health 200, store 34/3; prod diff empty. Release both endpoints.
