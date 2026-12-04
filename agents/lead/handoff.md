@@ -22,6 +22,8 @@ Last updated: 2026-11-28 (addendum on top of the 2026-10-31 body below, which is
   Pending: Hermes stack2 validation (brief hermes-stack2-fallback-validate.md, amendment 12-04: fixed scorer, S-gw / F-gw / F-raw).
   After it passes: worker flips the profile default (primary = qwen4, fallback = sigma) + runbook/docs; prod deploy is a separate GO
   with the deny lift window. Risk: macbookm1 then carries LLM + embed + rerank (single host for the whole query path).
+- 2026-12-04 OPERATOR GO: PROD LLM -> qwen4-35b NOW, regardless of the validation (briefs/hermes-prod-llm-qwen4.md: .env LLM keys
+  only, deny window, recreate lightrag-server/rag-gateway-api/ingest-worker). Latency is never a criterion (memory).
 - (superseded) PENDING: Hermes stack2 LLM A/B (briefs/hermes-stack2-llm-compare.md, qwen3.6-35b macbookm1 vs flash-next sigma). Hermes ran only response_format probes,
   was told STOP, and is standing by for the operator's go. Nothing running; prod untouched.
 - master == origin/master at session start (0 0).
