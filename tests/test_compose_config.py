@@ -252,22 +252,27 @@ class TestComposeConfig(unittest.TestCase):
 
 
 class TestLlmProfileOverlay(unittest.TestCase):
-    """The one-step LLM switch (docs/ops/llm-fallback-runbook.md).
+    """The one-step LLM switch (docs/ops/llm-profiles-runbook.md).
 
-    Production's LLM is a shared model that has had outages, and the fallback is
-    qwen3.6-35b on macbookm1's oMLX. The switch is two env files plus one variable,
-    so these tests pin the three things that make it safe:
+    Since 2026-12-04 the primary answer model is qwen4-35b on macbookm1's oMLX and the
+    fallback is sigma qwen3.8-flash. The switch is two env files plus one variable, so
+    these tests pin the four things that make it safe:
 
-    1. every LLM-consuming service loads `.env` FIRST and the profile second, because
-       in Compose the last env file wins for a repeated key;
-    2. the default profile (`.env.llm.sigma`) sets nothing, so the default mode is
-       exactly the configuration every measured run in docs/08 used, and a production
-       directory that has never heard of profiles keeps starting;
-    3. any other profile is gitignored, because it carries that host's key.
+    1. every LLM-consuming service loads `.env` FIRST and the profile second, because in
+       Compose the last env file wins for a repeated key;
+    2. the default profile is `qwen4`, so a plain `docker compose up -d` - by whoever,
+       days after an incident switch - lands on the primary rather than on whatever the
+       host's untracked `.env` happens to name. The old shape (default profile set
+       nothing) made the primary a fact about one untracked file;
+    3. the committed profile carries model IDENTITY only - never a credential; its values
+       are the operator's decision, written down so a change to them is a reviewable diff;
+    4. every other profile is gitignored, because it carries that host's key.
     """
 
-    PROFILE_LINE = ".env.llm.${LLM_PROFILE:-sigma}"
+    PROFILE_LINE = ".env.llm.${LLM_PROFILE:-qwen4}"
     SERVICES = ("lightrag-server", "gateway-api", "ingest-worker")
+    PRIMARY = {"LLM_MODEL": "qwen4-35b",
+               "LLM_BINDING_HOST": "http://192.168.1.190:1234/v1"}
 
     @classmethod
     def setUpClass(cls):
@@ -280,21 +285,38 @@ class TestLlmProfileOverlay(unittest.TestCase):
             self.assertEqual([str(item) for item in env_file], [".env", self.PROFILE_LINE],
                              f"{name}: the profile must overlay .env, never be overridden by it")
 
-    def test_the_default_profile_file_is_committed_and_sets_nothing(self):
-        path = COMPOSE_PATH.parent / ".env.llm.sigma"
+    def test_the_default_profile_names_the_primary_model(self):
+        path = COMPOSE_PATH.parent / ".env.llm.qwen4"
         self.assertTrue(path.is_file(),
                         "a missing default profile file makes every `compose up` fail")
-        assignments = [line for line in path.read_text(encoding="utf-8").splitlines()
-                       if line.strip() and not line.strip().startswith("#")]
-        self.assertEqual(assignments, [],
-                         "the sigma profile is the .env configuration itself; setting a key "
-                         "here would silently fork production's primary LLM")
-        self.assertIsNone(LITERAL_SECRET.search(path.read_text(encoding="utf-8")))
+        settings = {}
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, _, value = line.partition("=")
+                settings[key.strip()] = value.strip()
+        self.assertEqual(settings, self.PRIMARY,
+                         "the committed default profile IS production's primary LLM; "
+                         "changing it is an operator decision, not a drive-by edit")
 
-    def test_gitignore_keeps_other_profiles_out_of_the_repo(self):
+    def test_the_committed_profile_holds_no_credential(self):
+        path = COMPOSE_PATH.parent / ".env.llm.qwen4"
+        text = path.read_text(encoding="utf-8")
+        for line in text.splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key = line.partition("=")[0]
+                self.assertNotRegex(key, SECRETISH_KEY,
+                                    f"{key}: credentials stay in the host's .env, and "
+                                    "a committed profile must never grow one")
+        self.assertIsNone(LITERAL_SECRET.search(text))
+
+    def test_gitignore_keeps_every_other_profile_out_of_the_repo(self):
         lines = [line.strip() for line in GITIGNORE_PATH.read_text(encoding="utf-8").splitlines()]
         self.assertIn(".env.llm.*", lines, "a fallback profile carries that host's key")
-        self.assertIn("!.env.llm.sigma", lines, "the committed default must survive the ignore")
+        self.assertIn("!.env.llm.qwen4", lines, "the committed default must survive the ignore")
+        self.assertNotIn("!.env.llm.sigma", lines,
+                         "the fallback profile is host-local: it holds the sigma key")
 
 
 if __name__ == "__main__":

@@ -3,12 +3,14 @@ services:
     image: ghcr.io/hkuds/lightrag:v1.5.7
     container_name: lightrag-server
     env_file:
-      # Order matters: the LAST file wins for a repeated key (Compose semantics), so
-      # `.env` holds the stack and the LLM profile overlays it. `LLM_PROFILE=sigma`
-      # (the default, and the committed file sets nothing) therefore means exactly
-      # today's behaviour. See docs/ops/llm-fallback-runbook.md.
+      # Order matters: the LAST file wins for a repeated key (Compose semantics).
+      # `.env` holds the stack (and every credential); the LLM profile overlays it.
+      # The default profile is `qwen4`, and `.env.llm.qwen4` is committed, so a plain
+      # `docker compose up -d` - by whoever, whenever - names the same answer model
+      # this file names. `LLM_PROFILE=sigma` is the one-step fallback.
+      # Procedure: docs/ops/llm-profiles-runbook.md.
       - .env
-      - .env.llm.${LLM_PROFILE:-sigma}
+      - .env.llm.${LLM_PROFILE:-qwen4}
     environment:
       # INPUT_DIR MUST equal the --input-dir CLI argument below. LightRAG v1.5.7
       # writes uploads to the --input-dir argument but its parser looks for the
@@ -51,7 +53,7 @@ services:
         # Same two files, same order, so the gateway's keyword/rewrite calls follow the
         # LLM the retrieval answers from (they fall back to LLM_BINDING_* / LLM_MODEL).
         - .env
-        - .env.llm.${LLM_PROFILE:-sigma}
+        - .env.llm.${LLM_PROFILE:-qwen4}
       volumes:
         - ./source_docs:/app/source_docs
         - ./uploads:/app/uploads
@@ -79,9 +81,10 @@ services:
       env_file:
         # The worker drives LightRAG's ingest, whose extraction calls use the same LLM
         # binding; keeping the three services on one profile is what stops an ingest
-        # running on a different model than the answers.
+        # running on a different model than the answers. Entity extraction from now on
+        # runs on the profile's model - the existing graph was built on sigma.
         - .env
-        - .env.llm.${LLM_PROFILE:-sigma}
+        - .env.llm.${LLM_PROFILE:-qwen4}
       command: ["python", "-m", "app.worker"]
       volumes:
         - ./source_docs:/app/source_docs

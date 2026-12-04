@@ -45,38 +45,52 @@ Health check: `GET http://localhost:8020/health`. **Do not** use LightRAG's
 
 ## Validated Models
 
-The embeddings model **and** the reranker are served by the **oMLX** server at
-`192.168.1.190:1234` (macbookm1). **(changed 2026-10-09)** Older docs put embeddings
-and reranking on a **different host**; that is wrong for production. The exact binding
-strings are in the production `.env` (not copied here).
+The embeddings model, the reranker **and since 2026-12-04 the primary LLM** are served by
+the **oMLX** server at `192.168.1.190:1234` (macbookm1). **(changed 2026-10-09; the LLM
+joined on 2026-12-04)** Older docs put embeddings and reranking on a **different host**;
+that is wrong for production. The exact binding strings are in the production `.env` and
+`.env.llm.qwen4` (not copied here beyond the model id and host above). One box now carries
+all three: read the profile limit below before assuming an LLM switch buys availability.
 
-LLM: **(stale as of 2026-12-03 — read this before copying the block below)** production's
-answer model moved to **sigma qwen3.8-flash**, a shared model, and the values below are
-what production used when they were verified on 2026-10-09. `.env` is the source of truth
-for the current primary; the block below is now also, exactly, the **fallback** profile.
+LLM (**changed 2026-12-04**, operator decision): production answers from
+**qwen4-35b**, served by the same oMLX server at `192.168.1.190:1234`, and
+**sigma qwen3.8-flash** (`192.168.1.195:1234`, the host Open WebUI also points at) is
+the one-step fallback. The model id is exactly `qwen4-35b`; both strings live in
+`.env.llm.qwen4` and the host-local `.env.llm.sigma` respectively, which is where they
+were verified from on 2026-12-04.
 
 ```bash
-LLM_MODEL=qwen3.6-35b          # served by oMLX as Qwen3.6-35B-A3B
+LLM_MODEL=qwen4-35b            # macbookm1 oMLX — the primary, since 2026-12-04
 LLM_BINDING_HOST=http://192.168.1.190:1234/v1
 ```
 
-### LLM profiles: primary and fallback (2026-12-03)
+qwen4-35b is **not yet measured through this stack**: the operator moved production to it
+on 2026-12-04 while the stack2 S-gw validation run was still going. What has been
+measured is its neighbour on the same server — qwen3.6-35b at 81/100 against sigma's
+85/100 in the 2026-12-02 A/B — so treat the answer quality as pending, and treat
+`docker compose config` (below) as the source of truth for what is actually running.
 
-`compose.yml` loads `.env` and then `.env.llm.${LLM_PROFILE:-sigma}` for
+### LLM profiles: primary and fallback (changed 2026-12-04)
+
+`compose.yml` loads `.env` and then `.env.llm.${LLM_PROFILE:-qwen4}` for
 `lightrag-server`, `gateway-api` and `ingest-worker`, so the LLM can be switched and
-rolled back in one command each:
+switched back in one command each:
 
 ```bash
-LLM_PROFILE=fallback docker compose up -d    # macbookm1 qwen3.6-35b takes the answers
-LLM_PROFILE=sigma    docker compose up -d    # back to .env, i.e. today's primary
+LLM_PROFILE=sigma docker compose up -d      # sigma qwen3.8-flash takes the answers
+LLM_PROFILE=qwen4 docker compose up -d      # back to the primary (plain `up -d` too)
 ```
 
-`.env.llm.sigma` is committed and sets nothing, so the default is precisely the `.env`
-configuration. `.env.llm.fallback` is host-local and gitignored (it can carry that
-server's key). Setup, the `docker inspect` check for which profile is live, the
-verification and the known limit — **the fallback covers a sigma-side outage only,
-because macbookm1 also serves the embeddings and the reranker** — are in
-`docs/ops/llm-fallback-runbook.md`.
+`.env.llm.qwen4` is committed and carries the primary's model id and host, so **a plain
+`docker compose up -d` lands on qwen4-35b whatever the host's `.env` says** — the primary
+is a tracked, reviewable fact instead of a fact about one untracked file. `.env.llm.sigma`
+is host-local and gitignored, because it carries that server's key; the credential of the
+primary (`LLM_BINDING_API_KEY`) stays in `.env`, and `EMBEDDING_*` / `RERANK_*` are in
+`.env` alone. Setup, the deploy checklist, the `docker inspect` check for which profile is
+live, how to make a switch survive later `up -d` invocations, and the known limit —
+**on qwen4, macbookm1 serves the LLM *and* the embeddings *and* the reranker, so the
+sigma fallback covers a model problem, not a macbookm1 outage** — are in
+`docs/ops/llm-profiles-runbook.md`.
 
 Embeddings:
 

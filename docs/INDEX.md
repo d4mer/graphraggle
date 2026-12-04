@@ -21,8 +21,8 @@ Use this file as the main navigation page for the GraphRAG documentation set.
 1. `03-admin-operations.md`
 2. `06-api-reference.md`
 3. `10-printable-handbook.md`
-4. `ops/llm-fallback-runbook.md`: switch the answer LLM (sigma ↔ qwen3.6-35b on
-   macbookm1) in one command, and the limit that comes with it
+4. `ops/llm-profiles-runbook.md`: switch the answer LLM (qwen4-35b on macbookm1, the
+   primary ↔ sigma qwen3.8-flash) in one command, and the limit that comes with it
 
 ## Troubleshooting And History
 

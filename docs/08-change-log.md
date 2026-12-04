@@ -1417,7 +1417,9 @@ produce — handed extraction straight back to the LLM.
   `keyword_seeded`. `supplied_passes < passes` is the number that says a request went
   unprotected. `StageTimer` gained `add()` because the keyword step runs once per pass.
 
-**The switch** is two env files and one variable, no new service, no automatic failover:
+**The switch** *(the polarity below is superseded by the 2026-12-04 entry: the default
+profile is `qwen4` now, and `.env.llm.fallback` became the host-local `.env.llm.sigma`)*
+is two env files and one variable, no new service, no automatic failover:
 `compose.yml` now loads `.env` and then `.env.llm.${LLM_PROFILE:-sigma}` for
 `lightrag-server`, `gateway-api` and `ingest-worker` (in Compose the last env file wins),
 `.env.llm.sigma` is committed and **sets nothing** — so the default is exactly the
@@ -1440,3 +1442,48 @@ rule). Two existing tests were updated because they pinned the old behaviour:
 rejection case beside it) and `tests/test_scoped_pass.py`'s payload-bytes test (the
 keyword keys are now the only difference, and it says so).
 Hermes validates the switch on stack2 after merge.
+
+## 2026-12-04 — qwen4-35b becomes the primary answer model, sigma becomes the fallback
+
+Operator decision on 2026-12-04: production answers from **qwen4-35b** on macbookm1's
+oMLX (`http://192.168.1.190:1234/v1`, model id exactly `qwen4-35b`) as the normal model,
+with **sigma qwen3.8-flash** (`http://192.168.1.195:1234/v1`) kept as the one-step
+fallback. Hermes applied the `.env` half of that on production the same day
+(`agents/lead/briefs/hermes-prod-llm-qwen4.md`); this entry is the repo half, so the
+repo's default no longer contradicts the host.
+
+**The shape: profiles named by model, and the default one carries the primary's identity.**
+`compose.yml` loads `.env` and then `.env.llm.${LLM_PROFILE:-qwen4}` for
+`lightrag-server`, `gateway-api` and `ingest-worker`. `.env.llm.qwen4` is committed and
+names `LLM_MODEL` and `LLM_BINDING_HOST` — model **identity** only, never a credential —
+so a plain `docker compose up -d` lands on qwen4-35b **whatever the host's `.env` says**.
+That is the fix for the caveat the 2026-12-03 shape left behind: with an empty default
+profile the primary was a fact about one untracked file, and a recreate days after an
+incident switch went back to it silently. Changing the primary is now a two-line change to
+a tracked file, and `tests/test_compose_config.py::TestLlmProfileOverlay` pins the model
+id, the host, the no-credential rule and the ignore rule, so a drive-by edit to
+production's primary fails the suite. `.env.llm.sigma` is no longer committed (the old
+committed file set nothing): it is host-local and gitignored, because the sigma profile has
+to carry sigma's key now that `.env`'s key belongs to macbookm1. One command each way:
+`LLM_PROFILE=sigma docker compose up -d` / `LLM_PROFILE=qwen4 docker compose up -d`, and
+a switch can be made durable by recording `LLM_PROFILE=` in `.env` — all four behaviours
+were checked offline against `docker compose config` on Docker Compose 29.10 (fixture in
+the runbook's evidence section), including the loud failure when a named profile file does
+not exist.
+
+**What it costs, stated plainly** (`docs/ops/llm-profiles-runbook.md`, renamed from
+`llm-fallback-runbook.md` because it now describes both directions): on qwen4 the
+macbookm1 box serves the **LLM, the embeddings and the reranker**, so the sigma fallback
+covers a qwen4 / oMLX-model problem and **not** a macbookm1 outage; ingest follows the
+profile, so entity extraction from now on runs on qwen4 while the existing graph was built
+on sigma (accepted by the lead); and qwen4-35b is **not yet measured through this stack**
+— the stack2 S-gw run is that measurement, and the operator moved production first. No
+timeout, deadline or retry budget was added anywhere: latency is explicitly not a cap on
+this stack (operator). `docs/05-known-good-config.md`'s LLM block, which had carried a
+stale marker since 2026-12-03, now names the primary and the fallback for real.
+
+Suite: `1788 passed, 2 skipped, 330 subtests passed` (base `067cbd9`: 1787 / 2 / 330).
+`tests/test_compose_config.py`'s profile class went from 3 tests to 4: env-file order
+against the new default, the committed profile naming the operator's primary exactly, that
+profile holding no credential-shaped key, and the ignore rule now asserting that
+`.env.llm.sigma` is *not* un-ignored.
