@@ -47,6 +47,16 @@ remember the image stack2 used before so you can restore it exactly.
   we wait). No per-probe time caps that halt or skip: wait for every answer; only a real error (HTTP 5xx, connection refused, health
   failure) counts as a failure. Report any oMLX errors in F's window.
 
+## Re-plan 2026-12-05 (operator choice; replaces F-gw / F-raw / F mix10)
+macbookm1 is a small shared box (prod LLM + embed + rerank). One small qwen4 sample only:
+- **F-gw20:** 20 probes = every 5th probe of the S-gw list (S-gw rows 5, 10, ... 100; record the ids), qwen4-35b on stack2, gateway
+  door, same fixed scorer, client timeout 3600 s, strictly one at a time, 60 s pause between probes. No F-raw, no mix10.
+- Start at 22:00Z tonight (2026-12-05) from one chain script that waits until then; the stack2 switch to qwen4 happens in that chain
+  right before the first probe, not earlier. Stop on 2 consecutive real errors (5xx / 409 busy / refused) and restore stack2.
+- Report: OK/MISS for those 20 under S-gw (already have it) vs F-gw20, keyword_step supplied/passes, errors, answers lengths. Latency
+  only as plain numbers.
+- Then restore stack2 byte-exact as below (image + .env, cmp, health, 34/3). Prod untouched.
+
 ## Finish
 Restore stack2 to its pre-run image and .env (byte-exact, cmp), recreate, health 200, store 34/3; prod diff empty. Release both endpoints.
 Deliverable: scratch/fallback-validate/SUMMARY.md (STATUS line 1) + dated section in your run report.
