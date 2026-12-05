@@ -31,6 +31,9 @@ Last updated: 2026-11-28 (addendum on top of the 2026-10-31 body below, which is
   multilingual-e5 on macbookm1 (not ours; 11 calls/day from macbookm1 itself) and says continue. Re-plan qwen4 measurement as a small
   sequential sample or none (memory macbookm1-limited-capacity). Stack2 still on llm-fallback-1 image + sigma; restore pending.
   Open ideas for operator: EMBEDDING timeout 60 s fails under load; oMLX 409 "busy" -> gateway retry? Watcher: agents/lead/hermes-watch.sh.
+- 2026-12-05 POSTPONED BY OPERATOR until further notice. F-gw20 chain (20-probe qwen4 sample, brief re-plan 12-05) was killed by the
+  lead while still in its wait, before any switch; stack2 left on llm-fallback-1 image + sigma (restore pending). Prod unchanged on
+  qwen4-35b with the profile overlay. Hermes told to stand by. Resume = re-arm F-gw20 (scripts staged in scratch/fallback-validate/).
 - (superseded) PENDING: Hermes stack2 LLM A/B (briefs/hermes-stack2-llm-compare.md, qwen3.6-35b macbookm1 vs flash-next sigma). Hermes ran only response_format probes,
   was told STOP, and is standing by for the operator's go. Nothing running; prod untouched.
 - master == origin/master at session start (0 0).
