@@ -25,6 +25,12 @@ from pathlib import Path
 
 COMPOSE_PATH = Path(__file__).resolve().parents[1] / "compose.yml"
 GITIGNORE_PATH = Path(__file__).resolve().parents[1] / ".gitignore"
+COMPOSE_BUILD_PATH = COMPOSE_PATH.parent / "compose.build.yml"
+INSTALLER_PATH = COMPOSE_PATH.parent / "scripts" / "install_rag_stack.sh"
+DOCS_DIR = COMPOSE_PATH.parent / "docs"
+# Archived evidence and past briefs quote whatever was true then; a documentation guard must
+# be satisfied by the docs an operator actually reads.
+DOCUMENTATION_ARCHIVE_PARTS = {"runs", "briefs"}
 
 # The container path the ingest worker's SOURCE_DOCS_DIR points at
 # (./source_docs is mounted into gateway-api and ingest-worker).
@@ -127,9 +133,9 @@ def _parse_lines(lines: list[tuple[int, str]], index: int, parent_indent: int):
     return mapping, index
 
 
-def load_compose() -> dict:
+def load_compose(path: Path = COMPOSE_PATH) -> dict:
     lines: list[tuple[int, str]] = []
-    for raw in COMPOSE_PATH.read_text(encoding="utf-8").splitlines():
+    for raw in path.read_text(encoding="utf-8").splitlines():
         cleaned = _strip_comment(raw)
         if not cleaned.strip():
             continue
@@ -317,6 +323,113 @@ class TestLlmProfileOverlay(unittest.TestCase):
         self.assertIn("!.env.llm.qwen4", lines, "the committed default must survive the ignore")
         self.assertNotIn("!.env.llm.sigma", lines,
                          "the fallback profile is host-local: it holds the sigma key")
+
+
+class TestGatewayImageIsPinnedNotBuilt(unittest.TestCase):
+    """compose.yml must not be able to build the gateway from the host's working tree.
+
+    Found during the 2026-12-14 `rerank-gpu-1` deploy (ops report
+    `~/rag-project/scratch/rerank-gpu/REPORT.md`, deviation 4): `~/rag-project` on the Thinkpad
+    is a working directory, not a checkout of the tag the stack runs — its `app/` had no
+    `rerank_gate.py`. Both gateway services carried `build: {context: .,
+    dockerfile: Containerfile}`, so an ordinary `docker compose build` / `up --build` there
+    builds and starts a gateway WITHOUT the feature production is running, successfully. The
+    command was not wrong; the tree was.
+
+    Four properties keep that shut:
+
+    1. `compose.yml` names the image through `GATEWAY_IMAGE_TAG` (the pin) and defines **no**
+       build, so there is nothing for `--build` to act on;
+    2. `pull_policy: never` stays, so a tag that is not on the host is a refused start rather
+       than a registry pull — loud failure over silent downgrade;
+    3. the build definition exists only in `compose.build.yml`, which carries no `image:` and no
+       `pull_policy:`, so naming it cannot retag a running service either;
+    4. the installer's first-install build path stays exactly as it was: for a first install the
+       tree on disk *is* what you mean to run, and the generated file is byte-identical.
+    """
+
+    GATEWAY_SERVICES = ("gateway-api", "ingest-worker")
+    PINNED_IMAGE = "local/rag-gateway:${GATEWAY_IMAGE_TAG:-latest}"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.compose = load_compose()
+        cls.services = cls.compose["services"]
+        cls.compose_text = COMPOSE_PATH.read_text(encoding="utf-8")
+        cls.overlay = load_compose(COMPOSE_BUILD_PATH)
+
+    def test_no_gateway_service_can_be_built_from_compose_yml(self):
+        for name in self.GATEWAY_SERVICES:
+            self.assertNotIn("build", self.services[name],
+                             f"{name} has a build block again: on a host whose tree is not the "
+                             "running tag, `up --build` there rebuilds production from stale code")
+
+    def test_both_gateway_images_are_the_pinned_variable_not_a_literal_tag(self):
+        for name in self.GATEWAY_SERVICES:
+            image = str(self.services[name].get("image") or "")
+            self.assertEqual(image, self.PINNED_IMAGE,
+                             f"{name}: the tag must come from GATEWAY_IMAGE_TAG so the host can "
+                             "pin it in .env and read it back; a literal tag here is a second, "
+                             "hidden place to decide what runs")
+        self.assertNotIn("image: local/rag-gateway:latest", self.compose_text,
+                         "compose.yml must not still name :latest literally")
+
+    def test_pull_policy_never_stays_on_the_local_images(self):
+        # Without this, a missing pinned tag would reach for a registry (and fail confusingly);
+        # with it, compose refuses to start the service, which is the loud half of the design.
+        for name in self.GATEWAY_SERVICES:
+            self.assertEqual(str(self.services[name].get("pull_policy")), "never",
+                             f"{name}: local-only images must never be pulled")
+
+    def test_the_build_overlay_builds_both_services_and_retags_nothing(self):
+        overlay_services = self.overlay["services"]
+        self.assertEqual(set(overlay_services), set(self.GATEWAY_SERVICES),
+                         "the override should cover exactly the locally-built services")
+        for name in self.GATEWAY_SERVICES:
+            entry = overlay_services[name]
+            self.assertEqual(entry.get("build"), {"context": ".", "dockerfile": "Containerfile"},
+                             f"{name}: compose.yml has no build, so this file is the only place "
+                                 "the image definition lives")
+            for forbidden in ("image", "pull_policy", "container_name"):
+                self.assertNotIn(forbidden, entry,
+                                 f"{name}: an override that can set {forbidden} can retag or "
+                                 "re-point a running service while you are only trying to build")
+
+    def test_every_variable_compose_interpolates_is_written_down_in_the_docs(self):
+        """A `${VAR:-default}` nobody documented is a hidden switch on production.
+
+        The `:-latest` default is exactly such a switch, so it must be named in the docs an
+        operator reads; the guard is general, so the next interpolated variable cannot arrive
+        undocumented either.
+        """
+        names = set(re.findall(r"\$\{([A-Z][A-Z0-9_]+)(?::-[0-9A-Za-z._/:;-]*)?\}",
+                               self.compose_text))
+        self.assertIn("GATEWAY_IMAGE_TAG", names,
+                      "the pin must stay a variable in compose.yml, not a hardcoded tag")
+        documented: set[str] = set()
+        for path in DOCS_DIR.rglob("*.md"):
+            if DOCUMENTATION_ARCHIVE_PARTS.intersection(path.parts):
+                continue
+            documented.update(re.findall(r"\b([A-Z][A-Z0-9_]{3,})\b", path.read_text(encoding="utf-8")))
+        self.assertEqual(sorted(names - documented), [],
+                         "compose interpolates these and no live doc mentions them: "
+                         + ", ".join(sorted(names - documented)))
+
+    def test_the_installer_still_builds_on_first_install(self):
+        """The installer is the opposite case, pinned so nobody 'fixes' it into the prod shape.
+
+        A first install has no image to name: it must build, from the tree the script just
+        wrote. Changing this changes what every new install gets.
+        """
+        script = INSTALLER_PATH.read_text(encoding="utf-8")
+        self.assertIn('podman compose -f "$PROJECT_DIR/compose.yml" -p ragproj up -d --build',
+                      script, "the installer no longer builds the image it just scaffolded")
+        self.assertEqual(script.count("dockerfile: Containerfile"), 2,
+                         "the generated compose must keep a build block for both gateway "
+                         "services (repo compose.yml has none by design, the generated one needs both)")
+        self.assertIn("image: local/rag-gateway:latest", script,
+                      "a fresh install has nothing to pin yet; it gets :latest until an operator "
+                      "sets GATEWAY_IMAGE_TAG")
 
 
 if __name__ == "__main__":

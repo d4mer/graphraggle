@@ -24,6 +24,10 @@ EMBEDDING_MODEL=mxbai-embed-large-v1   # SUPERSEDED 2026-10-18: see the BGE-M3 e
 6. Uploads should remain in `uploads/`
 
 7. `gateway-api` and `ingest-worker` must use local build config and `pull_policy: never`
+   *(partly superseded 2026-12-14: `pull_policy: never` stays, and is now more important than
+   before — but `build:` is no longer in `compose.yml`. A rebuild from the host's working tree
+   shipped the wrong code often enough to become a rule; see the 2026-12-14 entry "the gateway
+   image is pinned, and nothing builds it by accident")*
 
 8. LightRAG container command must pass flags only, not `lightrag-server` again
 
@@ -1718,3 +1722,75 @@ minute as "is it up?".
 No claim is made here about what is live in production; that is the ops seat's deploy report.
 What changed is that the runbook can now be followed literally without hitting a wall at step
 one.
+
+## 2026-12-14 — the gateway image is pinned, and nothing builds it by accident
+
+Repo-side only (`compose.yml`, `compose.build.yml`, `scripts/install_rag_stack.sh` comments,
+docs). No app code, no image, no host touched — the Thinkpad's own `compose.yml`/`.env` edit is a
+separate ops step after this merge.
+
+**What nearly happened.** The deploy report for `rerank-gpu-1`
+(`~/rag-project/scratch/rerank-gpu/REPORT.md`, deviation 4) records that the Thinkpad's
+`~/rag-project` is **not a git checkout of master** — its `app/` had no `rerank_gate.py`. Both
+gateway services carried `build: {context: ., dockerfile: Containerfile}` in `compose.yml`, so an
+ordinary `docker compose build` or `up --build` in that directory builds and starts a gateway
+**without the feature production is running**, successfully, with a green `up` and a healthy
+health endpoint. The command was not wrong. The tree was.
+
+**The change.**
+
+```yaml
+# compose.yml, both gateway services
+image: local/rag-gateway:${GATEWAY_IMAGE_TAG:-latest}
+pull_policy: never          # unchanged, and now load-bearing
+# no build: block — it lives in compose.build.yml, used only when named
+```
+
+```bash
+docker compose -f compose.yml -f compose.build.yml build     # on purpose, from a tag checkout
+echo 'GATEWAY_IMAGE_TAG=rerank-gpu-1' >> .env               # the pin, on the host
+```
+
+`compose.build.yml` overrides `build:` and nothing else — no `image:`, no `pull_policy:` — so
+pointing at it cannot retag a running service or send compose to a registry. The tag in
+`compose.yml` stays the single statement of what runs. The `latest` default is deliberate: it is
+what an unconfigured host and every installer-built stack already get, so nothing changes for them
+until someone sets the variable.
+
+**The property this buys is a loud failure.** With no build block, a stray `--build` is ignored,
+and with `pull_policy: never` a tag that is not on the host makes compose **refuse to start the
+service**. A refused start is recoverable in one command; a silently older gateway answers health
+checks while missing the thing you came to deploy, which is the failure this closes.
+
+**Tests** (`tests/test_compose_config.py`, the existing compose guard file): no `build:` for
+either gateway service in `compose.yml`; both images are the pinned variable, not a literal tag;
+`pull_policy: never` still on both; `compose.build.yml` parses to the two build definitions and
+carries no `image:`/`pull_policy:`; every `${VAR:-…}` interpolated in `compose.yml` is documented
+somewhere in `docs/` (this is what forces `GATEWAY_IMAGE_TAG` to stay written down, and it also
+catches a new variable nobody told anyone about); and the installer's first-install build path is
+pinned so a future "make it match the repo" edit has to be deliberate.
+
+**Left as it was, on purpose.** `scripts/install_rag_stack.sh` still generates a compose with
+`build:` blocks and `image: local/rag-gateway:latest`, and still finishes with `up -d --build` —
+correct for a first install, where the tree on disk *is* what you mean to run; it now says why in
+comments, and the generated output is byte-identical. Three things found on the way and reported
+rather than changed: **`APP_IMAGE`** at the top of that script is passed into the generator and
+never used, so setting it does nothing; the deploy built with the host's `~/rag-project/Dockerfile`
+while this repo ships `Containerfile`, and only one of the two is under version control; and
+`docs/03`/`docs/09` speak `podman compose` while production runs `docker` (noted in the doc, not
+rewritten).
+
+**Docs that told you to do the unsafe thing are corrected**, because a rule that lives only in a
+runbook nobody reads before an incident is not a rule: `03-admin-operations.md` and
+`09-operator-cheat-sheet.md` both had a "Rebuild" section saying `compose up -d --build` in
+`~/rag-project`; `04-troubleshooting.md` had a "fix" for the pull-denied symptom that said to put
+`build:` back, and a recovery step that ran `--build`. `docs/05` records the pin and that
+production runs `local/rag-gateway:rerank-gpu-1`; `ops/rerank-gpu-runbook.md` §5 holds the rule,
+the command the deploy actually used, and how rollback differs now (retagging `:latest` fights the
+pin).
+
+Suite: `1903 passed, 2 skipped, 2 warnings, 330 subtests passed` (base was 1897 / 2 / 330; six
+new tests here). `docker compose config` was run locally against a scratch copy to prove the
+semantics rather than assert them: base `compose.yml` yields `local/rag-gateway:latest` with **no
+build definition at all**, and `-f compose.yml -f compose.build.yml` with `GATEWAY_IMAGE_TAG`
+exported yields `local/rag-gateway:rerank-gpu-1` plus `pull_policy: never` on both services.

@@ -186,6 +186,27 @@ ENV PYTHONUNBUFFERED=1
 
 CMD ["uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8000"]
 """,
+    # NOTE on the `build:` blocks in the compose.yml generated below, and why they are NOT a
+    # contradiction of the repository's compose.yml (which has none, and pins the image tag with
+    # GATEWAY_IMAGE_TAG):
+    #
+    #   A first install has no image to name. It has to build, from the tree this script just
+    #   wrote, and that tree IS what the install means to run. So the generated file keeps
+    #   `build:` + `image: local/rag-gateway:latest` and the script finishes with `up -d --build`.
+    #
+    #   Production is the opposite situation: the host tree drifts away from what the host runs,
+    #   so building from it is how a rebuild silently loses a feature. There the image is built
+    #   elsewhere from a tag, and the host pins the tag (docs/ops/rerank-gpu-runbook.md §5).
+    #
+    # So: if you are ever tempted to "fix" this file to match the repo's compose, don't — and
+    # never run this installer over a live stack to change its image. The scaffold is only
+    # written when PROJECT_DIR is absent or empty, unless FORCE=1, and FORCE=1 over a running
+    # production directory would hand it a compose.yml with `:latest` and no pin.
+    #
+    # Known dead knob, left alone deliberately: APP_IMAGE (line ~5) is passed into this block as
+    # argv[5] and never used — the generated compose hardcodes the tag. Setting APP_IMAGE today
+    # changes nothing. Reported rather than wired, because changing it changes what every install
+    # gets and no test covers this script yet.
     project_dir / "compose.yml": f"""services:
   lightrag-server:
     image: ghcr.io/hkuds/lightrag:v1.4.15
@@ -2152,6 +2173,11 @@ for name in ["__init__.py", "config.py", "auth.py", "lightrag_client.py", "gener
 PY
 
 printf "Building and starting services...\n"
+# `--build` belongs here and nowhere near a running stack: this is the one moment where the
+# tree on disk is definitionally what we want running (the app/ files were copied above, and
+# nothing is deployed yet). For a deployed stack the rule is the reverse — build from a tagged
+# clone/bundle elsewhere, change GATEWAY_IMAGE_TAG on the host, recreate the named services.
+# docs/ops/rerank-gpu-runbook.md section 5.
 podman compose -f "$PROJECT_DIR/compose.yml" -p ragproj up -d --build
 
 printf "Running post-start smoke tests...\n"

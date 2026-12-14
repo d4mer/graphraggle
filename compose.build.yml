@@ -1,0 +1,38 @@
+# Explicit-build override for the two locally-built gateway images.
+#
+# This file is deliberately NOT read by a plain `docker compose up`. Compose only applies
+# overrides you name on the command line, so the default stack (compose.yml) references an
+# image tag and has no way to build it — which is the point. The host tree is not necessarily
+# a checkout of what the host runs, and an accidental rebuild from whatever is on disk is a
+# silent downgrade: on 2026-12-14 a `up --build` on the Thinkpad would have produced a gateway
+# without the rerank gate production had just started running.
+#
+# Build only from a checkout (or bundle clone) of the tag you intend to ship, and say so
+# explicitly:
+#
+#     cd ~/rag-project/scratch/<tag-checkout>
+#     docker compose -f compose.yml -f compose.build.yml build
+#     docker compose -f compose.yml -f compose.build.yml up -d --no-deps gateway-api ingest-worker
+#
+# Then pin the tag on the production host with GATEWAY_IMAGE_TAG in `.env` — not by retagging
+# `:latest`. Full procedure and the command the last deploy actually used:
+# docs/ops/rerank-gpu-runbook.md section 5.
+#
+# This file overrides `build:` and nothing else. It carries no `image:` and no
+# `pull_policy:`, so pointing at it cannot retag a running service or make compose reach for a
+# registry: the tag in compose.yml stays the single source of what runs.
+#
+# scripts/install_rag_stack.sh does NOT use this file. A first install has no image to name,
+# so the compose it writes keeps its own `build:` blocks and runs `up -d --build`; that flow
+# builds from the tree it just wrote, which is the tree it means to run.
+
+services:
+  gateway-api:
+    build:
+      context: .
+      dockerfile: Containerfile
+
+  ingest-worker:
+    build:
+      context: .
+      dockerfile: Containerfile

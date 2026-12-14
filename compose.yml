@@ -52,11 +52,24 @@ services:
     restart: unless-stopped
 
   gateway-api:
-      build:
-        context: .
-        dockerfile: Containerfile
-      image: local/rag-gateway:latest
-      pull_policy: never
+      # No `build:` block in this file, on purpose, and this is the reason: the tree on the
+      # host is not necessarily a checkout of what the host runs. `docker compose build` or
+      # `up --build` in that directory then produces a gateway from whatever happens to be on
+      # disk — on 2026-12-14 that silently produced a gateway without the rerank gate that
+      # production was by then running. So images are built from a tagged clone or bundle,
+      # and the running tag is pinned below. The build definition lives in `compose.build.yml`
+      # and is only used when it is named on purpose, from a checkout of the tag you mean:
+      #     docker compose -f compose.yml -f compose.build.yml build
+      # Rule, and the exact command the 2026-12-14 deploy used:
+      # docs/ops/rerank-gpu-runbook.md section 5.
+      #
+      # The `latest` default is what an unconfigured host — and every install from
+      # scripts/install_rag_stack.sh — gets. Production sets GATEWAY_IMAGE_TAG in `.env`
+      # (e.g. `GATEWAY_IMAGE_TAG=rerank-gpu-1`) and then `docker compose config` shows the tag
+      # it will use. A floating `:latest` plus a retag is how a rollback quietly becomes a
+      # forward deploy; a named tag in `.env` is one line you can read, diff and roll back.
+      image: local/rag-gateway:${GATEWAY_IMAGE_TAG:-latest}
+      pull_policy: never      # local build only; compose must never reach for a registry here
       container_name: rag-gateway-api
       env_file:
         # Same two files, same order, so the gateway's keyword/rewrite calls follow the
@@ -87,11 +100,10 @@ services:
       restart: unless-stopped
 
   ingest-worker:
-      build:
-        context: .
-        dockerfile: Containerfile
-      image: local/rag-gateway:latest
-      pull_policy: never
+      # Same rule as gateway-api: built from a tag elsewhere, never from this tree by
+      # accident. See the comment above gateway-api.
+      image: local/rag-gateway:${GATEWAY_IMAGE_TAG:-latest}
+      pull_policy: never      # local build only; compose must never reach for a registry here
       container_name: rag-ingest-worker
       env_file:
         # The worker drives LightRAG's ingest, whose extraction calls use the same LLM

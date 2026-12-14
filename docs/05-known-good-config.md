@@ -26,6 +26,25 @@ Runtime is **Docker** (`docker compose`) — **not podman**. **(changed 2026-10-
 | `rag-chromadb` | `chromadb/chroma:latest` | |
 | `rag-ingest-worker` | `local/rag-gateway:rc2` (image `d0f31398fec5`) | **(changed 2026-10-15)** same image as the gateway. Correcting the stale note that used to sit here: the worker was **not** on a pre-packet-18 build (`d9d9ce2307a2`) — it has run rc-1 (`4629dcab0bea`) since **2026-10-10**, so packet-18's dedupe hardening was already live. Worker rollback uses `compose.rollback-rc2.yml`, not a retag — that override file lives on the Thinkpad and is **not** committed in this repo (see `08-change-log.md`) |
 
+**Both gateway containers are pinned by tag, and the repo compose no longer builds them**
+**(2026-12-14** — production now runs `local/rag-gateway:rerank-gpu-1`, the tag of the
+rerank-gate deploy; the row above is the 2026-10-15 record, left as it was written**)**:
+
+```bash
+# .env on the Thinkpad. compose.yml reads:
+#   image: local/rag-gateway:${GATEWAY_IMAGE_TAG:-latest}
+GATEWAY_IMAGE_TAG=rerank-gpu-1
+```
+
+Why it exists: `gateway-api` and `ingest-worker` used to carry `build: {context: .,
+dockerfile: Containerfile}` right in `compose.yml`, and the Thinkpad's `~/rag-project` is **not**
+a checkout of the tag it runs. So `docker compose build` or `up --build` there builds a gateway
+from whatever is on disk — on 2026-12-14 that would have quietly produced a gateway **without**
+the rerank gate production had just started running. The build definition now lives in
+`compose.build.yml` and is applied only when named on purpose, from a checkout of the tag you
+mean; `pull_policy: never` stays, so compose must never reach for a registry for a local image.
+Rule, commands and rollback: [`ops/rerank-gpu-runbook.md`](./ops/rerank-gpu-runbook.md) §5.
+
 Host ports (production):
 
 1. LightRAG — `9621:9621` on the host **(changed 2026-10-09)**; the repo
