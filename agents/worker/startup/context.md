@@ -1,6 +1,6 @@
 # worker — startup context
 
-Updated: 2026-12-14 ~17:00Z, after handing back the GPU-runbook docs fix.
+Updated: 2026-12-14 ~17:05Z, after the lead merged the GPU-runbook docs fix and I cleaned up.
 
 ## Identity / first moves after a restart
 
@@ -29,12 +29,11 @@ Nothing in my queue: `rig queue list --owned` → `[]`,
   `fafa765` docs, plus my context commit `1b2c21a`). Worktree `../graphraggle-gate-bge`
   removed and branch `worker/gate-bge` deleted with `git branch -d` (which proves the merge).
   Report kept at `/home/maverick/work/patches/gate-bge/handoff-body.md`.
-* **GPU-runbook docs fix — handed back, awaiting merge.** Row
-  `qitem-20261214163858-e6efa92f6fa496cd`, branch `worker/gpu-docs-fix`, worktree
-  `/home/maverick/work/graphraggle-gpu-docs`, one commit `80117f9` (docs only, 1897/2/330).
-  Report: `/home/maverick/work/patches/gpu-docs/handoff-body.md`. After the merge:
-  `git -C /home/maverick/work/graphraggle worktree remove ../graphraggle-gpu-docs` and
-  `git -C /home/maverick/work/graphraggle branch -d worker/gpu-docs-fix`.
+* **GPU-runbook docs fix — MERGED as `682aac5`** (row `qitem-20261214163858-e6efa92f6fa496cd`,
+  one commit `80117f9`, docs only). Worktree `../graphraggle-gpu-docs` removed and branch
+  `worker/gpu-docs-fix` deleted with `git branch -d` (proves the merge). Report kept at
+  `/home/maverick/work/patches/gpu-docs/handoff-body.md`. Lead took the deployed-`.env`
+  model-id check.
 * **New on master, not mine:** brief `86b7185` — *ops* deploys bge rerank (sigma GPU service +
   gate image `rerank-gpu-1` + production settings), operator GO. If the deploy finds a gate
   problem, that work will come back here; the gate facts are in
