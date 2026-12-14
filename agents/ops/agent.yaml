@@ -1,0 +1,35 @@
+name: ops
+version: "1.0"
+description: >-
+  Production-ops seat (second ops hand, covers when Hermes is down). Executes
+  lead-written ops briefs against the Thinkpad stack over ssh: backups, env
+  edits, named-service recreates, verification. Never pushes to GitHub.
+
+defaults:
+  runtime: pi
+
+profiles:
+  default:
+    summary: Ops execution profile.
+    uses:
+      skills: []
+      guidance: [role]
+      subagents: []
+      plugins: []
+      runtime_resources: []
+
+resources:
+  guidance:
+    - id: role
+      path: guidance/role.md
+
+startup:
+  files:
+    - path: guidance/role.md
+      delivery_hint: send_text
+      required: true
+    - path: startup/context.md
+      delivery_hint: send_text
+      required: true
+      applies_on: [fresh_start]
+  actions: []
