@@ -490,7 +490,7 @@ RERANK_GATE_ENABLED=true
 RERANK_GATE_TOKEN=<openssl rand -hex 32>
 RERANK_GATE_UPSTREAM_HOST=http://192.168.1.195:8083/v1/rerank
 RERANK_GATE_UPSTREAM_API_KEY=<the server's --api-key-file value>
-RERANK_GATE_MODEL=bge-reranker-v2-m3-Q8_0
+RERANK_GATE_MODEL=bge-reranker-v2-m3-Q8_0    # OUR label: the server echoes whatever `model` we send, so never copy it off the server, and never use the GGUF path - it keys the score cache
 RERANK_GATE_UPSTREAM_SCORE_TRANSFORM=sigmoid  # llama.cpp answers with a raw logit, not 0..1
 RERANK_GATE_MAX_TOKENS_PER_DOC=7500           # the best-scoring arm sent whole documents; the clamp is the bound
 RERANK_GATE_TOTAL_TOKEN_BUDGET=0              # off: cap x clamp is the ceiling, and the GPU spends ~4 s on it
@@ -498,7 +498,7 @@ RERANK_GATE_UPSTREAM_TIMEOUT=120              # sigma is fast; keep it below Lig
 # lightrag-server — the same token, because this is the header LightRAG sends to the gate
 RERANK_BINDING_HOST=http://gateway-api:8000/internal/rerank
 RERANK_BINDING_API_KEY=<the same value as RERANK_GATE_TOKEN>
-RERANK_MODEL=bge-reranker-v2-m3-Q8_0
+RERANK_MODEL=bge-reranker-v2-m3-Q8_0         # same label as RERANK_GATE_MODEL, chosen by us
 RERANK_BY_DEFAULT=true
 RERANK_TIMEOUT=180                             # always the LARGER of the two timeouts
 MIN_RERANK_SCORE=0.0                           # not optional; the runbook says why

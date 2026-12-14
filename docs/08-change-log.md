@@ -1634,12 +1634,15 @@ disliked. The transform is applied **before** assembly, so the ordering guarante
 conversion, not just before it; there is a test for exactly that, and it fails if the two
 steps are swapped.
 
-**Docs.** New `docs/ops/rerank-gpu-runbook.md`: the measurement table, the UUID-pinned
-`llama-server` invocation (pin by UUID, not by `CUDA2` — enumeration order is not ours to
-own) with a systemd user unit and `loginctl enable-linger`, the model's repository/path/sha
-and Apache-2.0 licence, what the gate does differently for this upstream, a `.env` deploy
-checklist, rollback in three steps, and seven post-deploy measurements. `docs/05`'s
-"to turn it on" block is now that GPU profile rather than macbookm1/jina, and
+**Docs.** New `docs/ops/rerank-gpu-runbook.md`: the measurement table, the `llama-server`
+invocation with its systemd user unit and `loginctl enable-linger`, the model's
+repository/path/sha and Apache-2.0 licence, what the gate does differently for this upstream,
+a `.env` deploy checklist, rollback in three steps, and seven post-deploy measurements.
+*(Two of its instructions were wrong and were corrected the same day by the deploy — the GPU
+pin and the model-id label; see the next entry. The original advice was to pin with
+`--device <GPU UUID>` rather than `--device CUDA2`, on the grounds that llama.cpp's numbering
+follows enumeration order. That instinct was right and the mechanism was wrong.)*
+`docs/05`'s "to turn it on" block is now that GPU profile rather than macbookm1/jina, and
 `ops/rerank-cost-runbook.md` has its speculations replaced by the measurement where the
 measurement exists (per-document truncation: 88 → 90 for 4× the time; total budget: off on
 the GPU profile, still 20 000 on macbookm1). A new drift test asserts the documented profile
@@ -1670,3 +1673,48 @@ neutral tail never outranking a scored document after conversion, usage accounti
 both neutral-tail regimes), `tests/test_rerank_gate_endpoint.py` (a 500 that cannot shrink, a
 500 that can, an upstream that always refuses — all still HTTP 200), and
 `tests/test_docs_defaults_match_config.py` (the profile-consistency assertions above).
+
+## 2026-12-14 (late) — two instructions in the GPU runbook were wrong; the deploy proved it
+
+Docs only. No code changed: the suite is the same 1897 tests before and after.
+
+The operator gave GO for the bge deploy, and while the ops seat was making sigma's reranker a
+durable service it hit two things `docs/ops/rerank-gpu-runbook.md` had stated wrongly. Both are
+corrected there; both are worth recording because each one is a way to be confidently wrong
+about a machine you have not touched.
+
+1. **`--device <GPU UUID>` is not accepted by this llama-server** — it answers
+   `invalid device: GPU-…` and exits. Under `Restart=always` that is a restart loop, so the
+   unit as written would have looked like a flaky GPU service rather than a bad flag. The
+   working pin, as running on sigma, restricts enumeration first and then names the only card
+   there is:
+
+   ```ini
+   Environment=CUDA_VISIBLE_DEVICES=<2060 SUPER GPU UUID>
+   ExecStart=/usr/bin/llama-server --device CUDA0 …
+   ```
+
+   The instinct behind the wrong advice was sound — llama.cpp's `CUDA0/CUDA1/CUDA2` numbering
+   follows enumeration order, which is why the speed test's `--device CUDA2` cannot be trusted
+   to mean the same card after a driver update. Restricting `CUDA_VISIBLE_DEVICES` by UUID gets
+   the same guarantee from the driver, where UUIDs are what they speak, and leaves `CUDA0`
+   unable to drift onto an LLM GPU. The unit's deployed settings are now recorded too:
+   `Restart=always`, `RestartSec=5`, `Nice=10`.
+
+2. **The model id is ours, not the server's.** The runbook said to use "the model id the
+   server reports". There is nothing to read: `/v1/rerank` **echoes whatever the request's
+   `model` field says**, and if the field is omitted it reports the loaded **file path**. So
+   copying from the server either copies our own word back or, worse, quietly adopts a path —
+   and that string keys the gate's score cache, so moving the GGUF would invalidate every
+   stored score for no reason. The rule is now: one label we chose — `bge-reranker-v2-m3-Q8_0` —
+   in `RERANK_MODEL` and `RERANK_GATE_MODEL`, never a path, never read off a response.
+
+Also documented from the same proving run: `/v1/rerank` answers **401 without the bearer key**
+(the endpoint is not open just because it is on the LAN), and §3's verification block now
+checks for that 401 before it checks for a good response — a reranker that answers everything
+unauthenticated is a different incident, and "did the key take?" should be answered in the same
+minute as "is it up?".
+
+No claim is made here about what is live in production; that is the ops seat's deploy report.
+What changed is that the runbook can now be followed literally without hitting a wall at step
+one.
