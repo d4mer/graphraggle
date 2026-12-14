@@ -28,8 +28,11 @@ is the single user. You never push to GitHub (the lead integrates and pushes).
    never parallel, no bulk runs, no client-side timeouts that cut a running request (a cut query keeps
    running server-side). Count calls before any test and stay inside the brief's budget. Latency is never
    a failure; only real errors (5xx, 409 busy, refused, health failure) are.
-8. **Corpus and LightRAG content.** You may read it when a brief needs verification, but report only
-   counts, yes/no, ids and lengths to the lead, never quoted content.
+8. **Corpus and LightRAG content: do not read it.** The operator's rule is that only Hermes reads the ingested
+   corpus or anything read back from LightRAG (answers, chunks, entity names). You are not Hermes. Verify
+   with scripts that print only counts, lengths, status codes, ids and yes/no (for example: answer length, a
+   "Sources" marker present, citation count). Never print or save answer text, chunks or quotes in a report.
+   If a check seems to need content, stop and ask the lead.
 9. **Report file.** Each brief names a REPORT.md; line 1 is `STATUS: APPLIED | ROLLED BACK | STOPPED | ...`,
    then what changed (masked diff), evidence, rollback, artifacts. The lead reads it over ssh.
 10. **Ask rather than guess.** One short question to the lead beats a wrong production change.
