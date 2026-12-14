@@ -10,6 +10,22 @@ class Envelope(BaseModel):
     error: dict[str, Any] | None = None
 
 
+class RerankGateRequest(BaseModel):
+    """What LightRAG's rerank binding posts to `RERANK_BINDING_HOST`.
+
+    The field set is the Jina/Cohere rerank contract LightRAG builds in
+    `lightrag/rerank.py:322-340`: `{model, query, documents, [top_n], return_documents}`.
+    Unknown extra fields are ignored by pydantic's default, so a future LightRAG that
+    sends more still reaches us.
+    """
+
+    query: str
+    documents: list[str] = []
+    model: str | None = None
+    top_n: int | None = None
+    return_documents: bool | None = None
+
+
 class QueryRequest(BaseModel):
     query: str
     company: str | None = None
