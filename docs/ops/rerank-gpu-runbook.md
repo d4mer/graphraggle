@@ -3,17 +3,27 @@
 Audience: whoever starts the reranker, whoever edits the production `.env`, and whoever has
 to explain why an answer's citations moved after a reranker swap.
 
-Status: **built into the gate, dark until the operator says deploy.** The gate itself
-(`app/rerank_gate.py`, endpoint `POST /internal/rerank`) and why it exists are covered by
+Status: **the operator gave GO on 2026-12-14 and the deploy is in flight** — sigma's reranker
+running as a systemd user service (proved), gateway images moving to `rerank-gpu-1` (repo
+master `3778f71`). Ask the ops seat's report for what is actually live; this file says what to
+run and what to check. The gate itself — `app/rerank_gate.py`, endpoint `POST /internal/rerank`
+— and why it exists are covered by
 [`rerank-cost-runbook.md`](./rerank-cost-runbook.md); this document is about the upstream it
-should now talk to: **bge-reranker-v2-m3 on sigma's RTX 2060 SUPER**, because that is what
-the measurements favour.
+now talks to: **bge-reranker-v2-m3 on sigma's RTX 2060 SUPER**, because that is what the
+measurements favour.
 
-Everything below marked *measured* came from the ops seat's offline replay of the 100
-answerable probes on stack2 (`agents/ops/scratch-parity/REPORT.md`, queue
+Everything marked *measured* came from the ops seat's offline replay of the 100 answerable
+probes on stack2 (`agents/ops/scratch-parity/REPORT.md`, queue
 `qitem-20261214123325-735291dbc6997fcf`, 2026-12-14) and its speed test
-(`~/rag-rerank/REPORT.md` on sigma). **Nothing here was verified against production**, and
-no production service was touched while writing it.
+(`~/rag-rerank/REPORT.md` on sigma).
+
+> **Corrected the same day, from the deploy.** Sections 2 and 3 originally told you to pin the
+> GPU with `--device <GPU UUID>`. That is **wrong for this llama-server** — it answers
+> `invalid device: GPU-…` and, under `Restart=always`, restart-loops. The working form is
+> `Environment=CUDA_VISIBLE_DEVICES=<UUID>` plus `--device CUDA0`, and it is what is running on
+> sigma. The model-id note was corrected in the same pass: llama.cpp echoes the request's
+> `model` field, so the id is ours to choose, not the server's to report. Both corrections came
+> from the ops seat proving it on the machine, not from this file.
 
 ---
 
@@ -43,10 +53,24 @@ is doing real work on most questions, and that is worth watching after deploy (�
 ## 2. The server
 
 Sigma has three GPUs. The 4060 Ti and 5060 Ti serve the LLM and must not be touched; the
-**2060 SUPER (8 GB) is the reranker's**. llama.cpp's own device labels (`CUDA0`, `CUDA1`,
-`CUDA2`) depend on enumeration order, so pin by UUID and let the label be whatever it is
-today (the speed test ran with `--device CUDA2`, which is what `llama-server --list-devices`
-reported for the 2060 SUPER on 2026-12-14):
+**2060 SUPER (8 GB) is the reranker's**.
+
+**Pin the GPU by restricting enumeration, not by llama.cpp's label.** This is the corrected
+form; the first version of this runbook said `--device <GPU UUID>`, and the ops seat proved
+during the 2026-12-14 deploy that **this llama-server rejects it** — `invalid device:
+GPU-…` — which under `Restart=always` is a restart loop rather than a clean failure.
+What works, as tested on sigma:
+
+* restrict the process to one card with the driver's own variable:
+  `CUDA_VISIBLE_DEVICES=<2060 SUPER GPU UUID>`;
+* then say `--device CUDA0`, which inside that restricted view **is** the 2060 SUPER.
+
+That keeps the property the label form was reaching for and drops its fragility: llama.cpp's
+`CUDA0/CUDA1/CUDA2` numbering follows enumeration order, so `--device CUDA2` (what the speed
+test ran, and what `llama-server --list-devices` reported for the 2060 that day) silently
+means a different card after a driver update or a GPU hotplug change. Under
+`CUDA_VISIBLE_DEVICES` there is exactly one card to number, so `CUDA0` cannot drift onto an
+LLM GPU.
 
 ```bash
 nvidia-smi --query-gpu=index,name,memory.used,memory.total,gpu_uuid --format=csv
@@ -62,13 +86,13 @@ Model, as downloaded and verified by the ops seat:
 | Path on sigma | `~/rag-rerank/models/bge-reranker-v2-m3-Q8_0.gguf` |
 | sha256 | `a43c7c9b…aa1d3` — **abbreviated here; take the full value from `~/rag-rerank/REPORT.md` on sigma and record it in the production change note.** It was verified there against the Hugging Face LFS oid. Do not deploy against a sha you cannot complete. |
 | License | Apache-2.0 (from the model card, recorded in that report) |
-| Model id on the wire | `bge-reranker-v2-m3-Q8_0` (llama.cpp reports the loaded name; whatever it is, it must equal `RERANK_MODEL` / `RERANK_GATE_MODEL`, because that id keys the gate's score cache) |
+| Model id label | `bge-reranker-v2-m3-Q8_0` — **ours, not the server's.** The ops seat confirmed on sigma that `/v1/rerank` echoes whatever the request's `model` field says (and falls back to the loaded file path when the field is omitted), so the id you see on the wire is not a fact to copy from the server. It is a label, and the only thing it must match is the other place we write it: `RERANK_MODEL` and `RERANK_GATE_MODEL`, because that string keys the gate's score cache. **Do not use the file path**: the same label then silently changes the moment somebody moves the GGUF, and every stored score is invalidated for no reason. One label, chosen once, in both containers. |
 
-Run it:
+Run it (interactive/manual start — the unit in §3 is the same command with the pin in `Environment=`):
 
 ```bash
-/usr/bin/llama-server \
-  --device <the 2060 SUPER UUID from above> \
+CUDA_VISIBLE_DEVICES=<2060 SUPER GPU UUID> /usr/bin/llama-server \
+  --device CUDA0 \
   --reranking --pooling rank \
   -m ~/rag-rerank/models/bge-reranker-v2-m3-Q8_0.gguf \
   -ngl 99 -c 8192 -b 8192 -ub 8192 -np 1 \
@@ -86,16 +110,19 @@ Two flags are load-bearing and are the source of the two limits the gate now enf
   it.
 
 `--api-key-file` is what makes the bearer key work; the gate sends
-`Authorization: Bearer <RERANK_GATE_UPSTREAM_API_KEY>`. A wrong key is a 401, and the gate
-answers that with the caller's own order (fail-open), so a key mistake looks like "reranking
-did nothing" rather than an error — check `gate.status` in the log (§6) if citations stop moving.
+`Authorization: Bearer <RERANK_GATE_UPSTREAM_API_KEY>`. **A request without the key gets
+HTTP 401** (confirmed on sigma — the endpoint is not open just because it is on the LAN), and
+so does a wrong one. The gate answers a 401 from the upstream with the caller's own order
+(fail-open), so a key mistake looks like "reranking did nothing" rather than an error — check
+`gate.status` in the log (§6) if citations stop moving.
 
 ## 3. Keeping it up: a systemd user unit
 
 `~/rag-rerank/.key` stays `chmod 600`. The unit deliberately does not put the key in
 `ExecStart`.
 
-`~/.config/systemd/user/rag-rerank-bge.service`:
+`~/.config/systemd/user/rag-rerank-bge.service` — as deployed on sigma on 2026-12-14, except
+for the UUID, which is per-machine:
 
 ```ini
 [Unit]
@@ -104,8 +131,14 @@ After=network-online.target
 
 [Service]
 Type=simple
+# The pin: only the 2060 SUPER is enumerable, so CUDA0 below is that card and nothing else,
+# whatever order the other two come up in later. Paste this machine's UUID
+# (nvidia-smi --query-gpu=index,name,gpu_uuid --format=csv). Do NOT put a UUID in --device:
+# this llama-server rejects it with "invalid device: GPU-…", and with Restart=always that is
+# a restart loop, not a failure.
+Environment=CUDA_VISIBLE_DEVICES=12345678-abcd-0000-1111-222233334444
 ExecStart=/usr/bin/llama-server \
-  --device 12345678-abcd-0000-1111-222233334444 \
+  --device CUDA0 \
   --reranking --pooling rank \
   -m /home/maverick/rag-rerank/models/bge-reranker-v2-m3-Q8_0.gguf \
   -ngl 99 -c 8192 -b 8192 -ub 8192 -np 1 \
@@ -113,25 +146,32 @@ ExecStart=/usr/bin/llama-server \
   --api-key-file /home/maverick/rag-rerank/.key
 Restart=always
 RestartSec=5
-# The UUID above is a placeholder: paste the one this machine reports. Pinning by UUID is
-# what keeps a kernel/driver update from moving the reranker onto an LLM GPU.
 Nice=10
 
 [Install]
 WantedBy=default.target
 ```
 
+`Restart=always` with `RestartSec=5` and `Nice=10` are the deployed settings: always, because
+the box is shared and a crash should not need a human; 5 s between attempts, so a bad flag
+shows up as `NRestarts` climbing in `systemctl status` — visible, and not a busy-loop hammering
+the driver, which is how the rejected `--device <UUID>` announces itself; `Nice=10` so a
+ranking burst never outranks the LLM serving the answer.
+
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now rag-rerank-bge
 loginctl enable-linger "$USER"          # this is what makes it survive a reboot/logout
-systemctl --user status rag-rerank-bge
+systemctl --user status rag-rerank-bge  # check NRestarts stays at 0 for a few minutes
 nvidia-smi --query-gpu=index,name,memory.used --format=csv   # only the 2060 SUPER grew
 ```
 
-Verify the *behaviour*, not just the process:
+Verify the *behaviour*, not just the process — including that the key is enforced:
 
 ```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8083/v1/rerank \
+  -H 'Content-Type: application/json' -d '{"query":"x","documents":["a"]}'      # expect 401
+
 curl -s -X POST http://127.0.0.1:8083/v1/rerank \
   -H "Authorization: Bearer $(cat ~/rag-rerank/.key)" \
   -H 'Content-Type: application/json' \
@@ -142,6 +182,10 @@ Expect `{"model":…,"object":"list","usage":{"prompt_tokens":…,"total_tokens"
 "results":[{"index":…,"relevance_score":…},…]}`, **sorted best first**, each `index` being a
 position in the `documents` array you sent, and `relevance_score` a **raw logit** — for this
 model roughly `-11 … +12`, not `0 … 1`. The gate turns that into `(0, 1)` (§4).
+
+The `model` in that response tells you nothing about the server: it is the label **you** sent,
+or the loaded file path when the request omits `model` (§2). Read it back as a check on your own
+request, never as the server's identity.
 
 ## 4. What the gate does differently for this upstream
 
@@ -164,7 +208,9 @@ same score cannot mix.
 Both containers read the same `.env`. One command at the end; no image rebuild needed for a
 `.env`-only change (`docker compose up -d` recreates what changed).
 
-- [ ] sigma's server is up on the UUID-pinned GPU and answered a synthetic `/v1/rerank` (§3).
+- [ ] sigma's server is up under the GPU-restricted unit (`Environment=CUDA_VISIBLE_DEVICES=
+      <2060 UUID>` + `--device CUDA0`), `NRestarts` is 0, only the 2060's memory grew, and it
+      answered a synthetic `/v1/rerank` — and 401 without the key (§3).
 - [ ] `RERANK_GATE_ENABLED=true`
 - [ ] `RERANK_GATE_TOKEN=<openssl rand -hex 32>` — and the **same value** in
       `RERANK_BINDING_API_KEY`. This is the header LightRAG sends to the gate; it is *not*
@@ -180,9 +226,11 @@ Both containers read the same `.env`. One command at the end; no image rebuild n
         `"fallback_reason":"http_401"`. Looks like "reranking did nothing".
 - [ ] `RERANK_GATE_UPSTREAM_HOST=http://192.168.1.195:8083/v1/rerank`
 - [ ] `RERANK_GATE_UPSTREAM_API_KEY=<the --api-key-file contents>`
-- [ ] `RERANK_GATE_MODEL=bge-reranker-v2-m3-Q8_0` **and** `RERANK_MODEL=<same>`. The id keys
-      the cache: renaming it invalidates every stored score, which is correct but worth
-      knowing when the first questions all miss.
+- [ ] `RERANK_GATE_MODEL=bge-reranker-v2-m3-Q8_0` **and** `RERANK_MODEL=<same>`: one label,
+      chosen by us, not read off the server (it echoes the request's `model` field) and not a
+      file path. The id keys the cache: renaming it invalidates every stored score, which is
+      correct but worth knowing when the first questions all miss — and a path silently does
+      the same thing whenever somebody moves the file.
 - [ ] `RERANK_GATE_UPSTREAM_SCORE_TRANSFORM=sigmoid`
 - [ ] `RERANK_GATE_MAX_TOKENS_PER_DOC=7500`, `RERANK_GATE_TOTAL_TOKEN_BUDGET=0` (off) —
       the measured-best profile. Worst case is then cap × clamp = 32 × 7500 = 240 000
@@ -270,9 +318,11 @@ request, plus `POST /internal/rerank/stats`.
 
 ## 7. What this change is not
 
-* **Not verified against production.** Offline suite only (1897 tests at hand-back); no call
-  to sigma, macbookm1 or the Thinkpad while building it. The gate has never talked to
-  llama.cpp; §5's last two checks are how that gets proved, on a real question.
+* **Not written from a live machine.** The gate code and the first version of this runbook
+  were built offline (1897 tests) with no call to sigma, macbookm1 or the Thinkpad — which is
+  precisely why two instructions here were wrong until the deploy proved them (§2's GPU pin,
+  §3's model-id label). What the server does is now the ops seat's observation on sigma,
+  recorded here; what the *stack* does under load is §6 and the deploy report, not this file.
 * **Not a per-request token limit for this upstream.** sigma does not have one, and with
   `RERANK_GATE_TOTAL_TOKEN_BUDGET=0` neither do we — the cap and the per-document clamp are
   the bound. The macbookm1 profile keeps the 20 000-token budget for a reason; see
