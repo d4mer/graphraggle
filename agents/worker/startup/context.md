@@ -1,6 +1,6 @@
 # worker — startup context
 
-Updated: 2026-12-14 ~17:05Z, after the lead merged the GPU-runbook docs fix and I cleaned up.
+Updated: 2026-12-14 ~18:45Z, after handing back the compose image-pin row.
 
 ## Identity / first moves after a restart
 
@@ -13,8 +13,9 @@ rig queue inbox-pending
 Then read this file. Repo: `/home/maverick/work/graphraggle` (cwd). Venv: `.venv/` (Python
 3.14, no tiktoken → our token counter is a conservative overcount).
 Tests: `.venv/bin/python -m pytest tests/ -q`.
-**Current baseline (`origin/master` = local `master`, checked 16:25Z): 1897 passed /
-2 skipped / 2 warnings / 330 subtests.** Verify before comparing numbers after any merge.
+**Current baseline (`origin/master`, checked 18:25Z): 1897 passed / 2 skipped / 2 warnings /
+330 subtests.** After `worker/compose-pin` merges it becomes **1903 / 2 / 330**. Verify before
+comparing numbers after any merge.
 
 ## State of play
 
@@ -34,6 +35,14 @@ Nothing in my queue: `rig queue list --owned` → `[]`,
   `worker/gpu-docs-fix` deleted with `git branch -d` (proves the merge). Report kept at
   `/home/maverick/work/patches/gpu-docs/handoff-body.md`. Lead took the deployed-`.env`
   model-id check.
+* **Compose image pin — handed back, awaiting merge.** Row
+  `qitem-20261214182111-7b97341b8037bffd`, branch `worker/compose-pin`, worktree
+  `/home/maverick/work/graphraggle-compose-pin`, commits `eab1cd5` (compose + tests) and
+  `8005827` (docs + installer comments), suite 1903/2/330. Report:
+  `/home/maverick/work/patches/compose-pin/handoff-body.md`. After the merge:
+  `git -C /home/maverick/work/graphraggle worktree remove ../graphraggle-compose-pin` and
+  `git -C /home/maverick/work/graphraggle branch -d worker/compose-pin`. The Thinkpad's own
+  `compose.yml`/`.env` edit is an ops step after the merge, not mine.
 * **New on master, not mine:** brief `86b7185` — *ops* deploys bge rerank (sigma GPU service +
   gate image `rerank-gpu-1` + production settings), operator GO. If the deploy finds a gate
   problem, that work will come back here; the gate facts are in
@@ -69,6 +78,25 @@ stays off until the operator says deploy.
   `rerank-gpu-1` = master `3778f71`), brief `agents/lead/briefs/ops-deploy-bge-rerank.md`.
   Ops report lives on the Thinkpad: `~/rag-project/scratch/rerank-gpu/REPORT.md`.
 
+## Compose facts (since 2026-12-14, after `worker/compose-pin`)
+
+* Repo `compose.yml` has **no `build:`** for `gateway-api`/`ingest-worker`; their image is
+  `local/rag-gateway:${GATEWAY_IMAGE_TAG:-latest}` with `pull_policy: never`. Build on purpose:
+  `docker compose -f compose.yml -f compose.build.yml build` from a checkout of the tag.
+* Production pins `GATEWAY_IMAGE_TAG=rerank-gpu-1` in the host `.env`; retagging `:latest` no
+  longer decides what starts. `pull_policy: never` means the tag must already be on the host —
+  a refused start is the intended loud failure (vs the 2026-12-14 near-miss: `~/rag-project` is
+  not a git checkout of master, so `up --build` there would have rebuilt a gateway without
+  `app/rerank_gate.py`).
+* `scripts/install_rag_stack.sh` deliberately still generates a compose **with** build blocks and
+  `:latest`, and still runs `up -d --build` — first install has no image to name. Its
+  generated output must stay byte-identical; `tests/test_compose_config.py` pins that.
+* Guard tests in `tests/test_compose_config.py`: no build block, pinned variable (no literal
+  `:latest`), `pull_policy: never`, `compose.build.yml` builds both and retags nothing, **every
+  `${VAR:-…}` in compose.yml must be documented in a live doc**, installer build path intact.
+* Stricter option offered but not taken: `${GATEWAY_IMAGE_TAG:?set in .env}` would make an unset
+  pin a hard failure. Lead's call; changes behaviour for hosts relying on the `latest` default.
+
 ## Open items I reported but did not touch (lead's call)
 
 1. `RERANK_ENABLED` (gateway citation reranker, `app/rerank.py` → `app/api.py:1656`) reads the
@@ -83,6 +111,13 @@ stays off until the operator says deploy.
    checking the deployed `.env` reads `bge-reranker-v2-m3-Q8_0` in both places.
 4. `scripts/install_rag_stack.sh` still bakes `LLM_MODEL=qwen3.6-35b` (lead: "noted, not now").
 5. Structure chunker has no size budget — the permanent fix for 7500-token rerank documents.
+6. `APP_IMAGE` in `scripts/install_rag_stack.sh` is a **dead knob** (passed to the generator,
+   never used; the generated compose hardcodes `:latest`).
+7. The deploy built with the host's `~/rag-project/Dockerfile` while the repo ships
+   `Containerfile` — only one is version-controlled, so "built from tag X" isn't reproducible
+   from the repo alone.
+8. `docs/ops/gl10-stack2-runbook.md` still deploys by retagging `:latest` and never names its
+   project directory (`-p`/`-f`) — stale after the pin, and ambiguous about which stack it hits.
 
 ## Rules I keep
 
