@@ -440,6 +440,49 @@ Gateway defaults that are **in force without being written in `.env`**:
    or support per-company workspaces - are listed in
    `docs/decisions/gl10-company-from-question-map.md`; nothing in this packet assumes an answer.
 
+## Rerank cost gate (the bounded path to the reranker) — **code defaults as shipped**, read
+from the `Field(default=...)` in `app/config.py` (verified 2026-12-14). The whole feature
+ships dark: `RERANK_GATE_ENABLED=false` means the endpoint answers 404 and no cache file is
+created, so an unconfigured host reranks exactly as it did before. `tests/test_docs_defaults_match_config.py`
+fails if this block and the code drift apart. Full reasoning for each number, and the
+measurement that would change it: `ops/rerank-cost-runbook.md`.
+
+```bash
+RERANK_GATE_ENABLED=false              # dark: endpoint 404s, no cache file, no behaviour change
+RERANK_GATE_TOKEN=                     # no default on purpose: enabled-but-unset refuses everything
+RERANK_GATE_UPSTREAM_HOST=             # where the real reranker is; unset means "no opinion", never a guess
+RERANK_GATE_UPSTREAM_API_KEY=          # the reranker's own key, separate from the gate's token
+RERANK_GATE_MODEL=                     # empty = RERANK_MODEL; the model id also keys the cache
+RERANK_GATE_CANDIDATE_CAP=32           # ceiling on candidates, taken in the caller's order
+RERANK_GATE_MAX_TOKENS_PER_DOC=768     # per-document truncation, longest prefix that fits
+RERANK_GATE_TOTAL_TOKEN_BUDGET=20000   # the number that actually binds: worst case per question
+RERANK_GATE_BATCH_SIZE=0               # 0 = one request, today's shape; batching needs a measurement first
+RERANK_GATE_UPSTREAM_TIMEOUT=900       # generous on purpose; must be SMALLER than LightRAG's RERANK_TIMEOUT
+RERANK_GATE_RETRY_PAUSE_SECONDS=15     # one pause-and-retry, on HTTP 409 only
+RERANK_GATE_CONCURRENCY=1              # two questions never overlap on macbookm1
+RERANK_GATE_QUEUE_LIMIT=8              # past this, callers get "no opinion" instead of a longer queue
+RERANK_CACHE_PATH=state/rerank_cache.sqlite3  # ./state is already mounted in both gateway containers
+RERANK_CACHE_MAX_ROWS=20000            # enforced on every write (0 = cache off)
+RERANK_CACHE_TTL_DAYS=30               # unused rows expire; a row still being asked for is kept
+```
+
+**To turn it on** — production values, **not** defaults, and they span two containers; the
+operator procedure (including the `RERANK_TIMEOUT` pairing and the `MIN_RERANK_SCORE=0.0`
+requirement) is `ops/rerank-cost-runbook.md` §4:
+
+```bash
+# gateway-api
+RERANK_GATE_ENABLED=true
+RERANK_GATE_TOKEN=<openssl rand -hex 32>
+RERANK_GATE_UPSTREAM_HOST=http://192.168.1.190:1234/v1
+RERANK_GATE_MODEL=jina-reranker-v3-mlx
+# lightrag-server — the same token, because this is the header LightRAG sends to the gate
+RERANK_BINDING_HOST=http://gateway-api:8000/internal/rerank
+RERANK_BINDING_API_KEY=<the same value as RERANK_GATE_TOKEN>
+RERANK_BY_DEFAULT=true
+RERANK_TIMEOUT=960
+```
+
 ## oMLX Behaviour Notes (measured 2026-10-09)
 
 1. The `tps` oMLX reports for **non-streaming** requests includes prefill, so it is
