@@ -10,9 +10,13 @@ This directory contains the repo-local OPS control-plane docs for the GraphRAG h
 4. [LLM profile runbook](./llm-profiles-runbook.md) — production's answer model is
    qwen4-35b on macbookm1; switch to the sigma fallback in one command and back, plus the
    deploy checklist and what that shared host costs the stack in availability
-5. [Operator evidence guide](./operator-evidence-guide.md)
-6. [Release readiness checklist](./release-readiness-checklist.md)
-7. [Templates](./templates/)
+5. [Rerank cost runbook](./rerank-cost-runbook.md) — why one question could make macbookm1
+   rank tens of thousands of tokens, the gate that bounds it (`POST /internal/rerank`), the
+   three numbers that decide the cost and how they were chosen, how to turn it on across two
+   containers, and the five measurements that say whether the budget is right
+6. [Operator evidence guide](./operator-evidence-guide.md)
+7. [Release readiness checklist](./release-readiness-checklist.md)
+8. [Templates](./templates/)
 
 ## Usage
 

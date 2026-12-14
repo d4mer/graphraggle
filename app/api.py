@@ -13,12 +13,18 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Respon
 from fastapi.responses import StreamingResponse
 
 from . import grounding
-from .auth import require_bearer
+from .auth import require_bearer, require_gate_token
 from . import document_identity
 from .config import settings
 from .generation import generate_document
 from .lightrag_client import client
-from .models import Envelope, GenerateDocumentRequest, QueryRequest, ReindexRequest
+from .models import (
+    Envelope,
+    GenerateDocumentRequest,
+    QueryRequest,
+    ReindexRequest,
+    RerankGateRequest,
+)
 from .multi_query import (
     build_multi_query_metadata,
     generate_rewrites_via_bypass,
@@ -66,6 +72,7 @@ from .openai_bridge import (
 )
 from .rewrite import RewriteResult, rewrite_query
 from .rerank import rerank_citations, truncate_citations
+from .rerank_gate import GateSettings, RerankGate
 from .company_scope import detect_companies, parse_alias_map, validate_aliases
 from .scoped_pass import (ScopedPass, company_scoped_pass,
                           no_scoped_material_message)
@@ -1154,6 +1161,68 @@ async def health():
             meta={"request_id": str(uuid.uuid4())},
             error={"code": "upstream_error", "message": str(exc)},
         )
+
+
+# ── The rerank gate (2026-12-14) ──────────────────────────────────────────
+# `RERANK_BINDING_HOST` is only a URL to LightRAG (api/config.py:894), so pointing it at
+# this endpoint puts the per-question reranker cost under a configured number instead of
+# "every candidate, whole, in one POST". LightRAG posts the Jina/Cohere rerank contract
+# (lightrag/rerank.py:322-340) and reads `{"results": [{index, relevance_score}]}`
+# (rerank.py:381-392), so this answers in that shape and in that shape only - it is not
+# the gateway Envelope, and the `gate` block beside `results` is extra information a
+# caller is free to ignore.
+#
+# It never reports an upstream problem as an HTTP status (see app/rerank_gate.py): a 5xx
+# here would be retried three times by LightRAG (rerank.py:232-238) against a box that is
+# already busy, which is the failure this change exists to remove.
+
+_rerank_gate: RerankGate | None = None
+
+
+def get_rerank_gate() -> RerankGate:
+    """The process-wide gate: one cache file and one upstream semaphore per process."""
+    global _rerank_gate
+    if _rerank_gate is None:
+        _rerank_gate = RerankGate(GateSettings(
+            upstream_host=settings.rerank_gate_upstream_host,
+            upstream_api_key=settings.rerank_gate_upstream_api_key,
+            model=settings.rerank_gate_model or settings.rerank_model,
+            candidate_cap=settings.rerank_gate_candidate_cap,
+            max_tokens_per_doc=settings.rerank_gate_max_tokens_per_doc,
+            total_token_budget=settings.rerank_gate_total_token_budget,
+            batch_size=settings.rerank_gate_batch_size,
+            upstream_timeout=settings.rerank_gate_upstream_timeout,
+            retry_pause_seconds=settings.rerank_gate_retry_pause_seconds,
+            concurrency=settings.rerank_gate_concurrency,
+            queue_limit=settings.rerank_gate_queue_limit,
+            cache_path=settings.rerank_cache_path,
+            cache_max_rows=settings.rerank_cache_max_rows,
+            cache_ttl_days=settings.rerank_cache_ttl_days,
+        ))
+    return _rerank_gate
+
+
+@app.post("/internal/rerank")
+async def internal_rerank(payload: RerankGateRequest,
+                          _: None = Depends(require_gate_token)) -> dict:
+    """Bounded, cached rerank on behalf of LightRAG's rerank binding."""
+    outcome = await get_rerank_gate().rerank(
+        payload.query,
+        payload.documents,
+        top_n=payload.top_n,
+        model=payload.model,
+    )
+    body: dict[str, Any] = {"results": outcome.results}
+    if payload.model:
+        body["model"] = payload.model
+    body["gate"] = outcome.stats
+    return body
+
+
+@app.post("/internal/rerank/stats", dependencies=[Depends(require_gate_token)])
+async def internal_rerank_stats() -> dict:
+    """Counters and cache size for the gate - the numbers the cost runbook reads."""
+    return get_rerank_gate().snapshot()
 
 
 @app.get("/ingest/status", response_model=Envelope, dependencies=[Depends(require_bearer)])

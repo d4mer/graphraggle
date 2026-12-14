@@ -24,6 +24,15 @@ services:
       # before first start; recreating it while the container runs leaves a stale
       # bind mount, so restart lightrag-server after removing/recreating it.
       INPUT_DIR: /data/lightrag_inputs
+      # RERANK_BINDING_HOST / RERANK_BINDING_API_KEY are set in `.env`, not here, and are
+      # dark unless someone puts them there. When the rerank cost gate is turned on
+      # (docs/ops/rerank-cost-runbook.md, section 4) this container's side of it is:
+      #   RERANK_BINDING_HOST=http://gateway-api:8000/internal/rerank
+      #   RERANK_BINDING_API_KEY=<the same value as the gateway's RERANK_GATE_TOKEN>
+      # RERANK_BINDING_HOST is only a URL to LightRAG - it posts there verbatim - and the key it
+      # sends with it is the gate's token, NOT the reranker's key. `RERANK_TIMEOUT` here
+      # must stay LARGER than the gateway's `RERANK_GATE_UPSTREAM_TIMEOUT`, or the caller
+      # gives up while macbookm1 is still ranking.
     command:
       - --host
       - 0.0.0.0
@@ -54,6 +63,12 @@ services:
         # LLM the retrieval answers from (they fall back to LLM_BINDING_* / LLM_MODEL).
         - .env
         - .env.llm.${LLM_PROFILE:-qwen4}
+      # The rerank cost gate (POST /internal/rerank) is dark: RERANK_GATE_ENABLED=false in
+      # app/config.py, so with nothing in `.env` this container behaves exactly as it did
+      # before - the endpoint 404s and no cache file is created. Enabling it is a `.env`
+      # edit on both containers; the settings pair, the shared token and the two timeouts
+      # are in docs/ops/rerank-cost-runbook.md, section 4. The cache lands in ./state
+      # (mounted below), so it needs no new volume.
       volumes:
         - ./source_docs:/app/source_docs
         - ./uploads:/app/uploads

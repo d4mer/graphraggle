@@ -23,6 +23,8 @@ Use this file as the main navigation page for the GraphRAG documentation set.
 3. `10-printable-handbook.md`
 4. `ops/llm-profiles-runbook.md`: switch the answer LLM (qwen4-35b on macbookm1, the
    primary ↔ sigma qwen3.8-flash) in one command, and the limit that comes with it
+5. `ops/rerank-cost-runbook.md`: bound the reranker's per-question cost (the gate at
+   `POST /internal/rerank`), the numbers behind it, and what to measure after turning it on
 
 ## Troubleshooting And History
 

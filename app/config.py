@@ -277,6 +277,52 @@ class Settings(BaseSettings):
     rerank_binding_api_key: Optional[str] = Field(default=None, alias="RERANK_BINDING_API_KEY")
     rerank_model: Optional[str] = Field(default=None, alias="RERANK_MODEL")
 
+    # ── The rerank gate (2026-12-14) ──────────────────────────────────────
+    # Everything below is OFF by default, and with RERANK_GATE_ENABLED=false nothing in
+    # this block has any effect: no endpoint, no cache file, no behaviour change.
+    #
+    # What it is: a bounded, cached, single-at-a-time caller for the real reranker, with
+    # an HTTP endpoint that speaks the rerank contract, so LightRAG's `RERANK_BINDING_HOST`
+    # can point at it and the per-question reranker input becomes a configured number
+    # instead of "every candidate, whole, in one request". The reasoning and the numbers:
+    # docs/ops/rerank-cost-runbook.md.
+    rerank_gate_enabled: bool = Field(default=False, alias="RERANK_GATE_ENABLED")
+    # The bearer token this gateway requires at POST /internal/rerank. It is what
+    # LightRAG sends, because LightRAG sends `RERANK_BINDING_API_KEY` as its rerank
+    # Authorization header - so on a host that turns the gate on, RERANK_GATE_TOKEN and
+    # RERANK_BINDING_API_KEY carry the same value, and that value is NOT the reranker's
+    # own key. No token configured (or no header) means the endpoint does not answer.
+    rerank_gate_token: Optional[str] = Field(default=None, alias="RERANK_GATE_TOKEN")
+    # Where the gate sends the work: the real reranker (oMLX), base URL or full /rerank
+    # URL - the same shape RERANK_BINDING_HOST had before the gate existed.
+    rerank_gate_upstream_host: Optional[str] = Field(default=None, alias="RERANK_GATE_UPSTREAM_HOST")
+    rerank_gate_upstream_api_key: Optional[str] = Field(default=None, alias="RERANK_GATE_UPSTREAM_API_KEY")
+    # Model id sent upstream. Defaults to RERANK_MODEL, because that is also what keys the
+    # cache: changing the reranker invalidates every cached score by construction.
+    rerank_gate_model: Optional[str] = Field(default=None, alias="RERANK_GATE_MODEL")
+    # The bound. Worst case per question = min(candidate_cap x max_tokens_per_doc,
+    # total_token_budget) tokens, and `total_token_budget` is the one that actually binds.
+    rerank_gate_candidate_cap: int = Field(default=32, alias="RERANK_GATE_CANDIDATE_CAP")
+    rerank_gate_max_tokens_per_doc: int = Field(default=768, alias="RERANK_GATE_MAX_TOKENS_PER_DOC")
+    rerank_gate_total_token_budget: int = Field(default=20000, alias="RERANK_GATE_TOTAL_TOKEN_BUDGET")
+    # 0 = one batch, i.e. today's single-call shape. Above 0 splits the planned documents
+    # into groups that are merged by score - sound only if the reranker scores each
+    # (query, document) pair independently, which is a stack2 measurement, not an
+    # assumption (docs/ops/rerank-cost-runbook.md).
+    rerank_gate_batch_size: int = Field(default=0, alias="RERANK_GATE_BATCH_SIZE")
+    # Generous on purpose: latency is not the constraint here, and a timeout that abandons
+    # a running ranking is how duplicate work reaches macbookm1. The gate shields its own
+    # call so even a caller that gives up cannot cancel it.
+    rerank_gate_upstream_timeout: int = Field(default=900, alias="RERANK_GATE_UPSTREAM_TIMEOUT")
+    rerank_gate_retry_pause_seconds: int = Field(default=15, alias="RERANK_GATE_RETRY_PAUSE_SECONDS")
+    rerank_gate_concurrency: int = Field(default=1, alias="RERANK_GATE_CONCURRENCY")
+    # Callers beyond this many waiters are answered with "no opinion" immediately instead
+    # of lengthening a queue on a shared box.
+    rerank_gate_queue_limit: int = Field(default=8, alias="RERANK_GATE_QUEUE_LIMIT")
+    rerank_cache_path: str = Field(default="state/rerank_cache.sqlite3", alias="RERANK_CACHE_PATH")
+    rerank_cache_max_rows: int = Field(default=20000, alias="RERANK_CACHE_MAX_ROWS")
+    rerank_cache_ttl_days: int = Field(default=30, alias="RERANK_CACHE_TTL_DAYS")
+
     multi_query_enabled: bool = Field(default=False, alias="MULTI_QUERY_ENABLED")
     multi_query_long_query_words: int = Field(default=20, alias="MULTI_QUERY_LONG_QUERY_WORDS")
     multi_query_rewrite_count: int = Field(default=2, alias="MULTI_QUERY_REWRITE_COUNT")

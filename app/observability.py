@@ -149,6 +149,21 @@ def _emit(line: dict[str, Any]) -> None:
         pass
 
 
+def emit_rerank_gate_log(stats: dict[str, Any], *, request_id: str | None = None) -> None:
+    """One JSON line per rerank-gate request: the whole cost decision, no text.
+
+    Counts, enums and token numbers only - no query, no document, no score. That is what
+    makes the line safe to keep on in production and safe to grep during an incident:
+    `status` says whether the reranker was asked at all, and the `dropped_*` / `tokens_*`
+    fields say what the bound cost. `docs/ops/rerank-cost-runbook.md` reads these.
+    """
+    line = {"event": "rerank_gate"}
+    if request_id:
+        line["request_id"] = request_id
+    line.update({key: value for key, value in stats.items() if value is not None})
+    _emit(line)
+
+
 def start_bridge_log(
     request_id: str,
     *,

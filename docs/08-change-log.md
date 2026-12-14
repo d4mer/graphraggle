@@ -1487,3 +1487,83 @@ Suite: `1788 passed, 2 skipped, 330 subtests passed` (base `067cbd9`: 1787 / 2 /
 against the new default, the committed profile naming the operator's primary exactly, that
 profile holding no credential-shaped key, and the ignore rule now asserting that
 `.env.llm.sigma` is *not* un-ignored.
+
+## 2026-12-14 — rerank cost: one bounded, cached caller for the reranker, dark by default
+
+Reranking was switched off on production that day (`RERANK_BY_DEFAULT=False`,
+`BRIDGE_ENABLE_RERANK=false`, `RERANK_ENABLED=false`) because a single question could make
+macbookm1 rank tens of thousands of tokens on a box that also serves embeddings and now
+the answer LLM. This entry is the change that makes switching it back on an operator
+decision rather than an incident: the amount of ranking a question can buy becomes a number
+in `app/config.py`, and a refusal becomes an opinion-free answer instead of three more jobs.
+
+**Where the cost actually is** (measured against the v1.5.7 wheel, `app/` untouched):
+`apply_rerank_if_enabled` (`lightrag/utils.py:6164`) hands the binding the full text of
+every retrieved candidate in one POST (`lightrag/rerank.py:322-340`); there is no candidate
+cap, and on the `jina` binding no per-document limit either, because `enable_chunking` and
+`max_tokens_per_doc` are only ever passed for `cohere`
+(`api/lightrag_server.py:2373-2423`) — so `RERANK_MAX_TOKENS_PER_DOC` has never done
+anything here. The order is rerank(everything) → `MIN_RERANK_SCORE` → `CHUNK_TOP_K` → token
+truncation, so retrieval parameters shrink what happens *after* the ranking. And
+`generic_rerank_api` retries three times on any client error (`lightrag/rerank.py:232-238`)
+while `RERANK_TIMEOUT` cancels only our side, so one oMLX 409 "model busy" became up to
+three identical 400–700 s rankings of the same documents.
+
+**The shape: `RERANK_BINDING_HOST` is only a URL to LightRAG** (`api/config.py:894`, handed
+verbatim to `aiohttp.post` at `lightrag/rerank.py:349`), so it points at the gateway's new
+`POST /internal/rerank` and the bound lives here. Nothing in the image is patched, and the
+one choke point covers every door that reranks — `/query`, the scoped pass, generation, the
+GraphRAG door, the Ollama bridge — because every door goes through that binding. Three
+promises, each with tests (`tests/test_rerank_gate.py`): **never fail upward** (any upstream
+409/5xx/timeout/garbage returns 200 carrying the caller's own order, which is what starves
+the retry loop); **one call at a time** (`RERANK_GATE_CONCURRENCY=1`, plus a bounded wait
+queue whose overflow is answered with "no opinion" rather than a longer queue); **a started
+call is never abandoned** (the upstream call is its own `asyncio.shield`ed task and writes
+its scores to the cache when it finishes, so a caller that gave up at `RERANK_TIMEOUT` is
+followed by a cache hit, not a second 400 s job). One pause-and-retry, on 409 only.
+
+**The bound** is `app/rerank_plan.py`: first `RERANK_GATE_CANDIDATE_CAP=32` candidates in
+the caller's order, each truncated to the longest prefix within
+`RERANK_GATE_MAX_TOKENS_PER_DOC=768`, stopping when `RERANK_GATE_TOTAL_TOKEN_BUDGET=20000`
+is spent — the budget is the number that actually binds, and worst case per question is
+`min(cap × per-doc, total)`. Tokens are counted by `structure_chunker.token_count`, the same
+ruler the chunker budgets with, and every request log line names which counter ran.
+`RERANK_GATE_BATCH_SIZE=0` keeps today's single-request shape: merging scores across batches
+is only sound if the reranker scores each pair independently, and that is a measurement on
+`jina-reranker-v3-mlx` that has not been taken. Scores are cached in
+`state/rerank_cache.sqlite3` (`./state` is already mounted in both gateway containers) under
+`sha256(version|query)` × `sha256(version|model|sent text)` — no question and no document
+text on disk, the model id in the key so a reranker swap invalidates every row by
+construction, and a truncation change changes the key, so a score earned on a truncated
+chunk can never be read as a score for the whole one. `app/auth.py:require_gate_token` is
+404 when disabled and 401 when unauthenticated, with a separate secret from `RAG_API_KEY`,
+because `8020` is published on the host and an open rerank relay is an open spend-button on
+macbookm1.
+
+**What it costs, stated plainly** (`docs/ops/rerank-cost-runbook.md`): the gate adds a hop
+and a cache file, and it does not make ranking cheap — it makes the cost configurable and
+the failure cheap. The 768-token per-document figure is a **cost policy, not a model
+limit** (`jina-reranker-v3-mlx` takes long documents), and it is the number most likely to
+be wrong; the runbook names the measurement that would settle it. `MIN_RERANK_SCORE` must
+stay `0.0` while the gate is on, because a fallback response carries scores in a
+`[0.5, 1.0]` band that express order and nothing else, and a threshold above that band would
+silently discard every chunk on exactly the requests where the reranker was unavailable.
+LightRAG's `RERANK_TIMEOUT` must stay larger than `RERANK_GATE_UPSTREAM_TIMEOUT` (prod's
+600 vs our default 900 is the wrong way round as shipped: raise theirs to 960 or lower ours
+to 540 — the runbook says to set the pair together). This is **not** a timeout, deadline or
+retry budget (there is none, deliberately: latency alone is not a cap on this stack, and an
+abandoned ranking is how the load doubled), **not** the citation reranker
+(`app/rerank.py`, already bounded at 5 × 4000 characters with a 10 s ceiling, unchanged and
+not routed through the gate), and **not** a fix for the unbounded structure chunker — the
+chunker is where a 7500-token rerank document is created, and capping it there is the
+permanent change this one buys time for.
+
+Suite: `1871 passed, 2 skipped, 330 subtests passed` (base `119f75e`: 1788 / 2 / 330).
+79 new tests in `tests/test_rerank_plan.py` (23), `tests/test_rerank_cache.py` (21),
+`tests/test_rerank_gate.py` (15), `tests/test_rerank_gate_endpoint.py` (20), plus four in
+`tests/test_docs_defaults_match_config.py` pinning the documented gate numbers to
+`app/config.py` in both directions — a new `RERANK_GATE_*` setting with no documented line
+fails, and so does a documented line the code does not have. Two of them found real bugs
+while being written: `RerankCache.__init__` let an `OSError` (a read-only `state/`) escape
+into the request path, and the row cap was only enforced every 32 stores, which made it a
+bound of `max_rows + 32` rather than `max_rows`.
