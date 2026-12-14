@@ -30,8 +30,9 @@ caller that wants "no opinion" gets exactly the order it sent.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from .structure_chunker import token_count, tokenizer_name
 
@@ -52,6 +53,46 @@ NEUTRAL_FLOOR = 0.5
 # Why a candidate did not go. Recorded per request so the cost decision is auditable.
 DROP_CANDIDATE_CAP = "candidate_cap"
 DROP_TOKEN_BUDGET = "token_budget"
+
+# ── upstream score transforms ────────────────────────────────────────────
+# A rerank endpoint is not obliged to return a calibrated 0..1 relevance score. The jina
+# binding production used returns something in [0, 1]; llama.cpp's `--reranking` server for
+# bge-reranker-v2-m3 returns the model's RAW LOGIT (measured range about -11 .. +12), and
+# LightRAG feeds `relevance_score` straight into `MIN_RERANK_SCORE` comparisons and into
+# its sort. So the transform is part of the contract with the upstream, not a display
+# setting: `none` keeps today's jina-shaped behaviour, `sigmoid` maps logits to (0, 1)
+# strictly monotonically, which is what makes a threshold like 0.0 keep working.
+TRANSFORM_NONE = "none"
+TRANSFORM_SIGMOID = "sigmoid"
+SCORE_TRANSFORMS = (TRANSFORM_NONE, TRANSFORM_SIGMOID)
+
+
+def sigmoid(value: float) -> float:
+    """Logistic function, written so neither tail overflows.
+
+    Strictly increasing over the whole real line, so it re-expresses an ordering without
+    changing it - which is the only property the caller depends on. bge's measured logits
+    (-11 .. +12) land in (1.7e-5, 1.0): distinct, positive, and inside the range a rerank
+    score is expected to be in.
+    """
+    if value >= 0.0:
+        return 1.0 / (1.0 + math.exp(-value))
+    below = math.exp(value)
+    return below / (1.0 + below)
+
+
+def transform_scores(scores: Mapping[int, float], transform: str) -> dict[int, float]:
+    """Apply a named transform to a {caller index: upstream score} map.
+
+    The cache stores the UPSTREAM's number and the transform is applied here, on the way
+    out, for two reasons: a score is a fact about a (query, document, model) triple and
+    stays true whichever way we choose to express it, and changing the transform on a
+    running host must not require flushing a cache that would otherwise be quietly re-read
+    in the wrong units.
+    """
+    if transform == TRANSFORM_SIGMOID:
+        return {index: sigmoid(score) for index, score in scores.items()}
+    return dict(scores)
 
 
 @dataclass(frozen=True)
@@ -190,6 +231,36 @@ def plan_rerank(
     )
 
 
+def _neutral_tail(remainder: Sequence[int], scores: Mapping[int, float],
+                  lowest: float) -> list[float]:
+    """Scores for the documents the reranker never scored, placed below every score it did.
+
+    Two regimes, because "below the lowest real score" and "never negative" are not both
+    achievable once the upstream reports negative numbers:
+
+    * **Lowest real score > 0** (jina-shaped 0..1, and everything a sigmoid transform
+      produces): the tail is squeezed into `(0, lowest)`. Strictly descending, strictly
+      positive, so `MIN_RERANK_SCORE=0.0` - the shipped and required value - cannot filter
+      away the very documents the gate refused to have an opinion about.
+    * **Lowest real score <= 0** (only reachable when the upstream reports raw logits while
+      the transform is configured as `none`): honesty wins over tidiness. The tail goes
+      strictly below the lowest score and is allowed to go negative, because the alternative
+      - tying the whole tail at 0.0 - would let an unscored document outrank one the
+      reranker actively disliked. A caller running `MIN_RERANK_SCORE=0.0` then drops them,
+      which is the visible cost of that misconfiguration; the gate also counts it
+      (`scores_out_of_band`) so it is visible in the stats too.
+    """
+    count = len(remainder)
+    if count <= 0:
+        return []
+    if lowest > 0:
+        head = lowest * 0.99
+        return [head * (1.0 - (position + 1) / (count + 1)) for position in range(count)]
+    highest = max(scores.values())
+    span = max(highest - lowest, 1.0)
+    return [lowest - span * (position + 1) / (count + 1) for position in range(count)]
+
+
 def neutral_scores(count: int, *, ceiling: float = NEUTRAL_CEILING,
                    floor: float = NEUTRAL_FLOOR) -> list[float]:
     """`count` strictly descending scores that express no preference.
@@ -256,11 +327,7 @@ def assemble_results(
     if lowest is None:
         tail = neutral_scores(len(remainder))
     else:
-        # Strictly below the lowest real score when there is one, so a document the
-        # reranker liked can never be overtaken by one it never saw.
-        head = max(lowest * 0.99, 0.0)
-        tail = [max(0.0, head * (1.0 - (position + 1) / (len(remainder) + 1)))
-                for position in range(len(remainder))]
+        tail = _neutral_tail(remainder, scores, lowest)
 
     results = [{"index": index, "relevance_score": score}
                for index, score in scored]

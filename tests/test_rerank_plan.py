@@ -15,11 +15,15 @@ from app.rerank_plan import (
     DROP_TOKEN_BUDGET,
     MIN_FILL_TOKENS,
     NEUTRAL_FLOOR,
+    TRANSFORM_NONE,
+    TRANSFORM_SIGMOID,
     assemble_results,
     merge_batch_scores,
     neutral_scores,
     plan_rerank,
     plan_stats,
+    sigmoid,
+    transform_scores,
     truncate_to_tokens,
 )
 from app.structure_chunker import token_count
@@ -151,6 +155,46 @@ class TestBatching(unittest.TestCase):
         self.assertEqual(merged, {0: 0.10, 1: 0.90, 4: 0.40, 5: 0.20})
 
 
+class TestScoreTransformPrimitives(unittest.TestCase):
+    """bge-reranker-v2-m3 answers with a raw logit; LightRAG compares it to a threshold."""
+
+    def test_sigmoid_is_strictly_increasing_across_the_measured_range(self):
+        values = [-11.0, -8.0, -3.0, -0.4, 0.0, 1.7, 3.1, 8.0, 12.0]
+        transformed = [sigmoid(value) for value in values]
+        self.assertEqual(transformed, sorted(transformed))
+        self.assertEqual(len(set(transformed)), len(values),
+                         "two distinct logits must not collapse to one reported score")
+        for score in transformed:
+            self.assertGreater(score, 0.0)
+            self.assertLess(score, 1.0)
+
+    def test_the_endpoints_the_measured_logits_land_on(self):
+        self.assertAlmostEqual(sigmoid(0.0), 0.5)
+        self.assertAlmostEqual(sigmoid(-11.0), 1.6701e-5, places=8)
+        self.assertGreater(sigmoid(12.0), 0.99999)
+
+    def test_it_does_not_overflow_at_absurd_logits(self):
+        # A broken or hostile upstream is not allowed to raise inside the gate: the
+        # fail-open promise depends on nothing between the response and the caller throwing.
+        self.assertEqual(sigmoid(1e6), 1.0)
+        self.assertEqual(sigmoid(-1e6), 0.0)
+
+    def test_none_is_the_identity_and_sigmoid_is_applied_per_score(self):
+        scores = {0: 3.1, 1: -11.0, 2: -0.4}
+        self.assertEqual(transform_scores(scores, TRANSFORM_NONE), scores)
+        mapped = transform_scores(scores, TRANSFORM_SIGMOID)
+        self.assertEqual(set(mapped), set(scores))
+        self.assertAlmostEqual(mapped[0], 0.9569, places=4)
+        self.assertLess(mapped[1], mapped[2] < mapped[0])
+
+    def test_the_transform_does_not_mutate_the_input(self):
+        # The same dict is what the cache produced; mutating it would corrupt the next
+        # request that reads the same rows.
+        scores = {0: 1.0}
+        transform_scores(scores, TRANSFORM_SIGMOID)
+        self.assertEqual(scores, {0: 1.0})
+
+
 class TestNeutralScores(unittest.TestCase):
     def test_strictly_descending_within_the_band(self):
         scores = neutral_scores(5)
@@ -181,6 +225,30 @@ class TestAssembleResults(unittest.TestCase):
         lowest_scored = 0.02
         for item in results[2:]:
             self.assertLess(item["relevance_score"], lowest_scored)
+            self.assertGreater(item["relevance_score"], 0.0,
+                               "a positive range must not push the tail negative: "
+                               "MIN_RERANK_SCORE=0.0 would then silently delete the "
+                               "documents the gate had no opinion about")
+
+    def test_a_positive_range_keeps_the_tail_positive_and_strictly_ordered(self):
+        # What a sigmoid transform always produces: tiny positives at the bottom.
+        results = assemble_results(8, {0: 0.9569, 1: 1.67e-5}, [0, 1])
+        tail = [item["relevance_score"] for item in results[2:]]
+        self.assertEqual(tail, sorted(tail, reverse=True))
+        self.assertLess(tail[0], 1.67e-5)
+        for score in tail:
+            self.assertGreater(score, 0.0)
+
+    def test_negative_upstream_scores_put_the_tail_strictly_below_them(self):
+        # Raw logits with the transform left off. Tying the tail at 0.0 would let an
+        # unscored document beat one the reranker disliked (0.0 > -0.4), so here the tail
+        # goes below the lowest score and takes the negative with it.
+        results = assemble_results(4, {0: 3.1, 1: -0.4, 2: 1.7}, [0, 1, 2])
+        tail = [item["relevance_score"] for item in results[3:]]
+        self.assertEqual([item["index"] for item in results[3:]], [3])
+        self.assertLess(tail[0], -0.4)
+        self.assertEqual([item["index"] for item in results[:3]], [0, 2, 1],
+                         "logits order, highest first; the disliked one keeps its place")
 
     def test_ties_keep_the_incoming_order(self):
         results = assemble_results(3, {2: 0.5, 0: 0.5, 1: 0.5}, [0, 1, 2])
