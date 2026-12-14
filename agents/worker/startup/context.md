@@ -1,6 +1,6 @@
 # worker — startup context
 
-Updated: 2026-12-14 ~18:45Z, after handing back the compose image-pin row.
+Updated: 2026-12-14 ~18:55Z, after the lead merged compose-pin and I cleaned up.
 
 ## Identity / first moves after a restart
 
@@ -13,9 +13,8 @@ rig queue inbox-pending
 Then read this file. Repo: `/home/maverick/work/graphraggle` (cwd). Venv: `.venv/` (Python
 3.14, no tiktoken → our token counter is a conservative overcount).
 Tests: `.venv/bin/python -m pytest tests/ -q`.
-**Current baseline (`origin/master`, checked 18:25Z): 1897 passed / 2 skipped / 2 warnings /
-330 subtests.** After `worker/compose-pin` merges it becomes **1903 / 2 / 330**. Verify before
-comparing numbers after any merge.
+**Current baseline (`origin/master` == local `master`, checked ~18:50Z): 1903 passed /
+2 skipped / 2 warnings / 330 subtests.** Verify again before comparing numbers after a merge.
 
 ## State of play
 
@@ -35,14 +34,12 @@ Nothing in my queue: `rig queue list --owned` → `[]`,
   `worker/gpu-docs-fix` deleted with `git branch -d` (proves the merge). Report kept at
   `/home/maverick/work/patches/gpu-docs/handoff-body.md`. Lead took the deployed-`.env`
   model-id check.
-* **Compose image pin — handed back, awaiting merge.** Row
-  `qitem-20261214182111-7b97341b8037bffd`, branch `worker/compose-pin`, worktree
-  `/home/maverick/work/graphraggle-compose-pin`, commits `eab1cd5` (compose + tests) and
-  `8005827` (docs + installer comments), suite 1903/2/330. Report:
-  `/home/maverick/work/patches/compose-pin/handoff-body.md`. After the merge:
-  `git -C /home/maverick/work/graphraggle worktree remove ../graphraggle-compose-pin` and
-  `git -C /home/maverick/work/graphraggle branch -d worker/compose-pin`. The Thinkpad's own
-  `compose.yml`/`.env` edit is an ops step after the merge, not mine.
+* **Compose image pin — MERGED (`2ccea4b`) and pushed.** Row
+  `qitem-20261214182111-7b97341b8037bffd`, commits `eab1cd5` (compose + tests) and `8005827`
+  (docs + installer comments). Worktree `../graphraggle-compose-pin` removed and branch
+  `worker/compose-pin` deleted with `git branch -d` (proves the merge). Report kept at
+  `/home/maverick/work/patches/compose-pin/handoff-body.md`. Still owed by **ops**: the
+  Thinkpad's own `compose.yml`/`.env` edit (set `GATEWAY_IMAGE_TAG`).
 * **New on master, not mine:** brief `86b7185` — *ops* deploys bge rerank (sigma GPU service +
   gate image `rerank-gpu-1` + production settings), operator GO. If the deploy finds a gate
   problem, that work will come back here; the gate facts are in
