@@ -43,9 +43,10 @@ _GATE_HEADING = "Rerank cost gate (the bounded path to the reranker)"
 
 # Names that appear in the gate's "to turn it on" block but are NOT gateway settings:
 # they belong to the LightRAG container. Listing them here is the admission that the block
-# spans two containers, and it keeps the alias check honest about the rest.
-_GATE_LIGHTRAG_NAMES = ("RERANK_BINDING_HOST", "RERANK_BINDING_API_KEY",
-                        "RERANK_BY_DEFAULT", "RERANK_TIMEOUT")
+# spans two containers, and it keeps the alias check honest about the rest - a typo in one
+# of these lines is an env var that silently does nothing.
+_GATE_LIGHTRAG_NAMES = ("RERANK_BINDING_HOST", "RERANK_BINDING_API_KEY", "RERANK_MODEL",
+                        "RERANK_BY_DEFAULT", "RERANK_TIMEOUT", "MIN_RERANK_SCORE")
 _GATE_ENABLE_FLAG = "RERANK_GATE_ENABLED"
 _ASSIGNMENT = re.compile(r"^(?P<name>[A-Z][A-Z0-9_]*)=(?P<value>.*)$")
 
@@ -217,6 +218,36 @@ class TestRerankGateDocsDefaults(unittest.TestCase):
                           "useless unless the binding points at it too")
         self.assertEqual(turn_on.get("RERANK_BY_DEFAULT", "").lower(), "true",
                          "turning the gate on without turning reranking back on is a no-op")
+
+    def test_the_turn_on_block_is_a_gpu_profile_whose_numbers_hang_together(self):
+        """The documented production profile is an operational claim; check the claims.
+
+        These are the four things that would make an operator's deploy fail in a way they
+        could not read off a health check: the wrong score scale, a timeout pair the wrong
+        way round, a threshold that silently deletes chunks, and a typo in a variable name.
+        """
+        turn_on = _documented_values(_fenced_blocks(self.text, _GATE_HEADING)[1])
+        self.assertEqual(turn_on.get("RERANK_GATE_UPSTREAM_SCORE_TRANSFORM"), "sigmoid",
+                         "the bge upstream returns raw logits; documenting the profile "
+                         "without the transform documents a gate that compares logits to "
+                         "a probability threshold")
+        self.assertEqual(turn_on.get("MIN_RERANK_SCORE", "").strip(), "0.0",
+                         "any positive threshold can delete every chunk on a fallback")
+        self.assertEqual(turn_on.get("RERANK_GATE_TOTAL_TOKEN_BUDGET"), "0",
+                         "the measured-best arm sent whole documents")
+
+        ours = int(turn_on["RERANK_GATE_UPSTREAM_TIMEOUT"])
+        theirs = int(turn_on["RERANK_TIMEOUT"])
+        self.assertLess(ours, theirs,
+                        "LightRAG must out-wait the gate, or it gives up mid-ranking and "
+                        "the question pays for a ranking it never reads")
+
+        defaults = _code_defaults()
+        unknown = [name for name in turn_on
+                   if name not in defaults and name not in _GATE_LIGHTRAG_NAMES]
+        self.assertEqual(unknown, [],
+                         "documented env lines that match nothing the code or LightRAG "
+                         "reads: " + ", ".join(sorted(unknown)))
 
     def test_the_gate_block_says_whether_it_is_defaults_or_production(self):
         start = self.text.index(_GATE_HEADING)

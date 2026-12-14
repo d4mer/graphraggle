@@ -1,0 +1,285 @@
+# Rerank on sigma's GPU — the bge profile
+
+Audience: whoever starts the reranker, whoever edits the production `.env`, and whoever has
+to explain why an answer's citations moved after a reranker swap.
+
+Status: **built into the gate, dark until the operator says deploy.** The gate itself
+(`app/rerank_gate.py`, endpoint `POST /internal/rerank`) and why it exists are covered by
+[`rerank-cost-runbook.md`](./rerank-cost-runbook.md); this document is about the upstream it
+should now talk to: **bge-reranker-v2-m3 on sigma's RTX 2060 SUPER**, because that is what
+the measurements favour.
+
+Everything below marked *measured* came from the ops seat's offline replay of the 100
+answerable probes on stack2 (`agents/ops/scratch-parity/REPORT.md`, queue
+`qitem-20261214123325-735291dbc6997fcf`, 2026-12-14) and its speed test
+(`~/rag-rerank/REPORT.md` on sigma). **Nothing here was verified against production**, and
+no production service was touched while writing it.
+
+---
+
+## 1. Why the upstream is changing, in one table
+
+*measured*, evidence_in_context over the same 100 probes, same candidate pools:
+
+| method | score | wall per call (min / median / max) |
+|---|---|---|
+| no rerank (pool order) | **87 / 100** | — (no call) |
+| jina-reranker-v3-mlx on macbookm1, bounded input (cap 32, 768 tok/doc) | **81 / 100** | 6.50 / 8.81 / 16.33 s |
+| bge-reranker-v2-m3 on sigma, same bounded input (bge-768) | **88 / 100** | 0.97 / 1.10 / 2.24 s |
+| bge-reranker-v2-m3 on sigma, whole documents (bge-full: cap 32, 7500 tok/doc, no total budget) | **90 / 100** | 1.46 / 4.44 / 9.96 s |
+
+Three things follow, and they are the reason for this change:
+
+1. **jina reranking was worse than not reranking** (81 vs 87): on this probe set it moved
+   evidence *out* of the top 20 more often than it moved evidence in (gained 2, lost 8).
+2. **bge is ahead of the baseline**, and ahead of jina, at roughly a fifth of the time.
+3. **Truncating documents to 768 tokens costs about 2 points** (88 → 90) and saves about
+   4× the time (111 s vs 466 s for 100 calls). On a GPU that answers in single-digit
+   seconds, the quality is the thing worth buying.
+
+Pool sizes over those probes: min 32, **median 60**, max 60 — so `RERANK_GATE_CANDIDATE_CAP=32`
+is doing real work on most questions, and that is worth watching after deploy (§6).
+
+## 2. The server
+
+Sigma has three GPUs. The 4060 Ti and 5060 Ti serve the LLM and must not be touched; the
+**2060 SUPER (8 GB) is the reranker's**. llama.cpp's own device labels (`CUDA0`, `CUDA1`,
+`CUDA2`) depend on enumeration order, so pin by UUID and let the label be whatever it is
+today (the speed test ran with `--device CUDA2`, which is what `llama-server --list-devices`
+reported for the 2060 SUPER on 2026-12-14):
+
+```bash
+nvidia-smi --query-gpu=index,name,memory.used,memory.total,gpu_uuid --format=csv
+# record the UUID of the NVIDIA GeForce RTX 2060 SUPER; re-check `memory.used` afterwards
+```
+
+Model, as downloaded and verified by the ops seat:
+
+| | |
+|---|---|
+| Repository | `gpustack/bge-reranker-v2-m3-GGUF` (Hugging Face) |
+| File | `bge-reranker-v2-m3-Q8_0.gguf`, about 0.6 GB |
+| Path on sigma | `~/rag-rerank/models/bge-reranker-v2-m3-Q8_0.gguf` |
+| sha256 | `a43c7c9b…aa1d3` — **abbreviated here; take the full value from `~/rag-rerank/REPORT.md` on sigma and record it in the production change note.** It was verified there against the Hugging Face LFS oid. Do not deploy against a sha you cannot complete. |
+| License | Apache-2.0 (from the model card, recorded in that report) |
+| Model id on the wire | `bge-reranker-v2-m3-Q8_0` (llama.cpp reports the loaded name; whatever it is, it must equal `RERANK_MODEL` / `RERANK_GATE_MODEL`, because that id keys the gate's score cache) |
+
+Run it:
+
+```bash
+/usr/bin/llama-server \
+  --device <the 2060 SUPER UUID from above> \
+  --reranking --pooling rank \
+  -m ~/rag-rerank/models/bge-reranker-v2-m3-Q8_0.gguf \
+  -ngl 99 -c 8192 -b 8192 -ub 8192 -np 1 \
+  --host 0.0.0.0 --port 8083 \
+  --api-key-file ~/rag-rerank/.key          # chmod 600; never on the command line
+```
+
+Two flags are load-bearing and are the source of the two limits the gate now enforces:
+
+* **`-c 8192` is a per-document input limit.** One document longer than 8192 tokens is
+  answered **HTTP 500**. Total request tokens are *not* limited: *measured* 100 × 2500 =
+  204 707 tokens in about 15 s on the idle card.
+* **`-np 1`** means one slot: the server serialises requests internally, so the gate's
+  `RERANK_GATE_CONCURRENCY=1` costs nothing and keeps the queue where we can see and count
+  it.
+
+`--api-key-file` is what makes the bearer key work; the gate sends
+`Authorization: Bearer <RERANK_GATE_UPSTREAM_API_KEY>`. A wrong key is a 401, and the gate
+answers that with the caller's own order (fail-open), so a key mistake looks like "reranking
+did nothing" rather than an error — check `gate.status` in the log (§6) if citations stop moving.
+
+## 3. Keeping it up: a systemd user unit
+
+`~/rag-rerank/.key` stays `chmod 600`. The unit deliberately does not put the key in
+`ExecStart`.
+
+`~/.config/systemd/user/rag-rerank-bge.service`:
+
+```ini
+[Unit]
+Description=bge-reranker-v2-m3 rerank server on the RTX 2060 SUPER (sigma)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/llama-server \
+  --device 12345678-abcd-0000-1111-222233334444 \
+  --reranking --pooling rank \
+  -m /home/maverick/rag-rerank/models/bge-reranker-v2-m3-Q8_0.gguf \
+  -ngl 99 -c 8192 -b 8192 -ub 8192 -np 1 \
+  --host 0.0.0.0 --port 8083 \
+  --api-key-file /home/maverick/rag-rerank/.key
+Restart=always
+RestartSec=5
+# The UUID above is a placeholder: paste the one this machine reports. Pinning by UUID is
+# what keeps a kernel/driver update from moving the reranker onto an LLM GPU.
+Nice=10
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now rag-rerank-bge
+loginctl enable-linger "$USER"          # this is what makes it survive a reboot/logout
+systemctl --user status rag-rerank-bge
+nvidia-smi --query-gpu=index,name,memory.used --format=csv   # only the 2060 SUPER grew
+```
+
+Verify the *behaviour*, not just the process:
+
+```bash
+curl -s -X POST http://127.0.0.1:8083/v1/rerank \
+  -H "Authorization: Bearer $(cat ~/rag-rerank/.key)" \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"what is the demurrage rate?","documents":["alpha bravo charlie","delta echo fox"]}'
+```
+
+Expect `{"model":…,"object":"list","usage":{"prompt_tokens":…,"total_tokens":…},
+"results":[{"index":…,"relevance_score":…},…]}`, **sorted best first**, each `index` being a
+position in the `documents` array you sent, and `relevance_score` a **raw logit** — for this
+model roughly `-11 … +12`, not `0 … 1`. The gate turns that into `(0, 1)` (§4).
+
+## 4. What the gate does differently for this upstream
+
+All four are in `app/rerank_gate.py` / `app/rerank_plan.py`; all are covered by tests.
+
+| Setting | For bge on llama.cpp | Why |
+|---|---|---|
+| `RERANK_GATE_UPSTREAM_SCORE_TRANSFORM=sigmoid` | **required** | The upstream returns logits. LightRAG feeds `relevance_score` to `MIN_RERANK_SCORE` comparisons and into its sort, and a logit of `-3` against a threshold of `0.0` is not the same statement as a probability of `0.05` against `0.0`. `sigmoid` maps to `(0, 1)` strictly monotonically, so **the order cannot change** — only the scale. It also keeps the neutral tail inside `(0, 1)`: unscored documents are squeezed under the lowest real score without going negative, so `MIN_RERANK_SCORE=0.0` cannot filter away the documents the gate had no opinion about. `none` keeps jina's behaviour. |
+| `RERANK_GATE_UPSTREAM_MAX_DOC_TOKENS=7500` | clamp | 8192 is what the server refuses above (`-c 8192`), and 7500 leaves 692 tokens of headroom for the fact that our token counter is not the model's tokenizer. It **clamps** `RERANK_GATE_MAX_TOKENS_PER_DOC`: the smaller of the two wins, so setting the cost policy to `0` ("send whole documents") cannot produce an oversized request. |
+| `RERANK_GATE_SHRINK_RETRY_ON_500=true` | backstop | If a document still gets the batch refused, the gate resends that batch **once, without its largest document** — a smaller payload than the one just refused, so it cannot add load — and the dropped document comes back with no opinion in the caller's own order. A second refusal stops the attempts; the batch fails open. Timeouts never trigger this (a timeout says nothing about the documents). |
+| `usage` accounting | observation | The response's `usage.total_tokens` is logged as `upstream_total_tokens`, next to our own `tokens_planned`. That is the calibration between the two tokenizers, on one line, per request. |
+
+**The cache stores the upstream's number, not the transformed one.** A score is a fact about
+(query, document, model); how we express it is ours to change. Switching `none` → `sigmoid`
+on a running host therefore does not need the cache flushed, and the two expressions of the
+same score cannot mix.
+
+## 5. Deploy checklist (production `.env`)
+
+Both containers read the same `.env`. One command at the end; no image rebuild needed for a
+`.env`-only change (`docker compose up -d` recreates what changed).
+
+- [ ] sigma's server is up on the UUID-pinned GPU and answered a synthetic `/v1/rerank` (§3).
+- [ ] `RERANK_GATE_ENABLED=true`
+- [ ] `RERANK_GATE_TOKEN=<openssl rand -hex 32>` — and the **same value** in
+      `RERANK_BINDING_API_KEY`. This is the header LightRAG sends to the gate; it is *not*
+      the reranker's key. Mixing them up is the most likely deploy error, and the two
+      mistakes look different:
+      * wrong **gate** token → the gate answers 401, LightRAG retries three times
+        (`rerank.py`: 4 s then 8 s), then logs `Error during reranking: …, using original
+        chunks`. So the answer survives, un-reranked, and every question pays ~12 s. The
+        symptom is LightRAG logging a rerank error and **no `{"event":"rerank_gate"…}` line
+        in the gateway log at all** — the request never got in.
+      * wrong **upstream** key → the gate gets the 401 from llama.cpp and fails open: a
+        `rerank_gate` line with `"status":"neutral_upstream_failed"`,
+        `"fallback_reason":"http_401"`. Looks like "reranking did nothing".
+- [ ] `RERANK_GATE_UPSTREAM_HOST=http://192.168.1.195:8083/v1/rerank`
+- [ ] `RERANK_GATE_UPSTREAM_API_KEY=<the --api-key-file contents>`
+- [ ] `RERANK_GATE_MODEL=bge-reranker-v2-m3-Q8_0` **and** `RERANK_MODEL=<same>`. The id keys
+      the cache: renaming it invalidates every stored score, which is correct but worth
+      knowing when the first questions all miss.
+- [ ] `RERANK_GATE_UPSTREAM_SCORE_TRANSFORM=sigmoid`
+- [ ] `RERANK_GATE_MAX_TOKENS_PER_DOC=7500`, `RERANK_GATE_TOTAL_TOKEN_BUDGET=0` (off) —
+      the measured-best profile. Worst case is then cap × clamp = 32 × 7500 = 240 000
+      tokens, and *measured* 204 707 tokens took about 15 s on that card.
+- [ ] The timeout pair, together: `RERANK_GATE_UPSTREAM_TIMEOUT=120`,
+      `RERANK_TIMEOUT=180`. **LightRAG's must be the larger**, or the caller abandons a
+      ranking that is still running and the question pays for work it never reads.
+- [ ] `MIN_RERANK_SCORE=0.0` — and it must **stay** there. Two reasons, both silent:
+      a positive threshold can drop the neutral band the gate returns when it has no opinion
+      (a wholly failed batch answers with strictly descending scores in `[0.5, 1.0]`; a
+      partially scored batch puts its unscored tail just under the lowest real score), and
+      sigmoid scores are not probabilities in any useful sense: a bge logit of `-0.4` — mild
+      dislike, still ranked above a `-3` — becomes `0.40`, and LightRAG's *own* default
+      (`min_rerank_score`, 0.5 in 1.5.7) would delete it. Leaving the variable unset is
+      therefore not the safe option; setting it to `0.0` is.
+- [ ] `RERANK_BY_DEFAULT=true`, `BRIDGE_ENABLE_RERANK=true` — the doors the operator wants
+      reranking again.
+- [ ] `RERANK_ENABLED`: **leave `false`.** See the decision below.
+- [ ] After `docker compose up -d`: ask one real question, then read the last
+      `{"event":"rerank_gate",…}` line in the gateway log. It must say `"status":"scored"`,
+      `"score_transform":"sigmoid"`, `upstream_total_tokens` present, and `cache_misses` > 0
+      on the first ask, `cache_hits` > 0 if you ask it twice.
+- [ ] Unauthenticated probe: `curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8020/internal/rerank`
+      → `401`. With the token → `200`.
+
+**`RERANK_ENABLED` — the decision, and why it stays off.** `RERANK_ENABLED` is the gateway's
+own *citation* reranker (`app/rerank.py`, reordering the answer's citations, bounded at 5 ×
+4000 characters with a 10 s ceiling). It reads **the same `RERANK_BINDING_HOST` /
+`RERANK_BINDING_API_KEY`** that must now point at the gate — both containers read the same
+`.env`. Turning it on with the gate's URL in place makes rag-gateway POST to itself, then on
+to sigma: it works, but it costs a self-hop, and it competes for the gate's single upstream
+slot with the retrieval rerank it is meant to complement. So: leave it off, and if citation
+reranking is wanted later it should get its own variable rather than inherit this one.
+Reported rather than changed here because the gateway's citation path is outside this brief.
+
+### Rollback
+
+In order of preference:
+
+1. **`RERANK_BY_DEFAULT=false`** (and `BRIDGE_ENABLE_RERANK=false`) — retrieval stops asking
+   for reranking at all. Nothing else changes, and the pool-order behaviour you get back is
+   the *measured* 87/100 baseline, not a guess.
+2. **Delete `RERANK_BINDING_HOST`** on `lightrag-server` — LightRAG goes back to talking to
+   its own binding directly (with its 3× retry behaviour, so this is the "the gate itself is
+   the problem" escape, and it should be rare).
+3. `RERANK_GATE_ENABLED=false` — the endpoint 404s. Prefer 1 or 2: this one leaves
+   LightRAG's own retry loop in play if it still has a binding host configured.
+
+Doing nothing is also a valid state: with sigma's server down the gate returns **the
+caller's incoming order**, which for a mix-mode query *is* the pool order, i.e. the 87/100
+baseline. That is the point of fail-open, and it is counted (`neutral_responses`) rather than
+hidden.
+
+## 6. Measure after deploy
+
+The numbers come from one place: the gateway log line `{"event":"rerank_gate",…}`, one per
+request, plus `POST /internal/rerank/stats`.
+
+1. **Did it actually score?** `gate.status` should be `scored`; `cache_only` on repeats;
+   `neutral_*` only when something failed. `gate.requests` and `gate.neutral_responses` from
+   `/internal/rerank/stats` give the fail-open rate — a *rising* count is sigma being busy
+   or down, and the fix is the server, not a bigger budget.
+2. **Rerank time for one question**, from the gateway's stage timings, against the *measured*
+   1.5–4.4 s median. If production is far above that, look at whether the GPU is shared
+   (`nvidia-smi`) before touching any budget.
+3. **Is the cap binding?** `candidates_in` vs `candidates_planned`, `dropped_by_cap`. With
+   *measured* pool sizes around 60 and a cap of 32, expect `dropped_by_cap ≈ 28` on most
+   questions. That is deliberate — but if you want to know whether 60 candidates score better
+   than 32, that is the knob, and the probe set is the test.
+4. **Token calibration**: `tokens_planned` (ours, and in this venv a *conservative
+   overcount*, since nothing pins tiktoken) vs `upstream_total_tokens` (llama.cpp's own).
+   Our number above theirs is expected; a number **below** theirs would mean our counter is
+   under-counting for that content, which is the case the 692-token margin and the 500
+   shrink-retry exist to cover.
+5. **Did the 500 path fire?** `oversized_retry`, `documents_dropped_oversized` in stats.
+   Nonzero means real chunks are bigger than the limit thinks they are — read
+   `oversized_dropped_indices` against the request and decide whether to lower
+   `RERANK_GATE_UPSTREAM_MAX_DOC_TOKENS` or fix the chunker.
+6. **Did the config drift?** `scores_out_of_band` in stats is nonzero when reported scores
+   left `[0, 1]`, which almost always means the transform is set to `none` against a logit
+   upstream — someone swapped the reranker and not the config.
+7. **Quality**, once: the same probe replay the ops seat ran, on production, with reranking
+   on. The claim being tested is not "90/100 in the lab" but "bge-on is at least as good as
+   the 87 you are running now".
+
+## 7. What this change is not
+
+* **Not verified against production.** Offline suite only (1897 tests at hand-back); no call
+  to sigma, macbookm1 or the Thinkpad while building it. The gate has never talked to
+  llama.cpp; §5's last two checks are how that gets proved, on a real question.
+* **Not a per-request token limit for this upstream.** sigma does not have one, and with
+  `RERANK_GATE_TOTAL_TOKEN_BUDGET=0` neither do we — the cap and the per-document clamp are
+  the bound. The macbookm1 profile keeps the 20 000-token budget for a reason; see
+  [`rerank-cost-runbook.md`](./rerank-cost-runbook.md).
+* **Not the fix for chunk size.** The structure chunker still has no size budget, which is
+  why a single chunk can be thousands of tokens. That remains the permanent fix.
+* **Not a quality claim about bge.** The 90 vs 87 vs 81 numbers are one offline replay of 100
+  probes on stack2 with a particular pool-fetch configuration. They are strong enough to
+  choose an upstream and to set defaults; they are not a production measurement, and §6.7 is
+  where that gets one.

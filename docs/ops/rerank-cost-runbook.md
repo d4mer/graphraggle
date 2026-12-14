@@ -8,6 +8,14 @@ Status: **built, off by default.** Nothing in this change is active until
 pointed at the gateway. With the flag off the code path does not exist: no endpoint
 answers, no cache file is created, no behaviour changes.
 
+> **Read [`rerank-gpu-runbook.md`](./rerank-gpu-runbook.md) first for the profile
+> production should deploy.** Since this document was written the upstream has changed:
+> bge-reranker-v2-m3 on sigma's RTX 2060 SUPER, which measured **ahead of no-rerank** where
+> jina-on-macbookm1 measured **behind** it (§5, item 4). This file stays the cost story —
+> why one question could make macbookm1 rank hundreds of thousands of tokens, and how the
+> gate bounds it — and the macbookm1 profile, which is still the fallback upstream and still
+> needs the 20 000-token budget that the GPU profile turns off.
+
 ---
 
 ## 1. The problem, in production terms
@@ -78,8 +86,11 @@ them. Worst case per question = `min(cap × per-doc, total)` = **min(32 × 768, 
 | Setting | Default | Reasoning | What would change it |
 |---|---|---|---|
 | `RERANK_GATE_CANDIDATE_CAP` | `32` | The rerank result is only used to choose `CHUNK_TOP_K=20` chunks. Ranking 32 to pick 20 keeps every plausible winner; 64 doubles the cost to reorder things below the cut. It is also above `DEFAULT_TOP_K=40`'s usual yield after dedupe, so on today's retrieval it rarely binds at all. | Measure `dropped_by_cap` in the request log. If it is consistently > 0 *and* the eval's citation order changes when the cap is raised, raise it. |
-| `RERANK_GATE_MAX_TOKENS_PER_DOC` | `768` | The production reranker (`jina-reranker-v3-mlx`) accepts long documents, so this is a cost policy, not a model limit. It is above the ~512-token span most cross-encoders are trained on, and a chunk's query-relevant span is almost always local: the second half of a 7500-token chunk rarely decides whether that chunk belongs in the top 20. It is also ~4× the 200-token figures used for the citation-path rerank, i.e. deliberately generous. | This is the number most likely to be wrong. Test it by raising it to 1536 and re-running the eval probe set: if citation order and answer scores do not move, the cheaper number is the right one. Watch `documents_truncated` alongside it. |
-| `RERANK_GATE_TOTAL_TOKEN_BUDGET` | `20000` | The number that actually binds, and the one to reason about: it is the per-question ceiling on the shared box. 20 000 tokens of cross-encoder work is roughly what the incident question spent in 400–700 s at ~4× the candidates; the budget keeps the *shape* of today's ranking while capping the worst case. | Set it from the oMLX measurement in §5, not from theory: pick the budget whose measured ranking time is a small fraction of `RERANK_TIMEOUT`. |
+| `RERANK_GATE_MAX_TOKENS_PER_DOC` | `768` | The production reranker at the time (`jina-reranker-v3-mlx`) accepts long documents, so this was a cost policy, not a model limit. It is above the ~512-token span most cross-encoders are trained on. | **Measured 2026-12-14, and it moved**: on bge-reranker-v2-m3, whole documents scored 90/100 against 88/100 at 768 tokens, for 4× the time (466 s vs 111 s over 100 probes). On a GPU that answers in single-digit seconds the quality is worth buying, so the GPU profile sets this to `7500`. Keep `768` on macbookm1, where the same request took 6.5–16 s. See `documents_truncated`. |
+| `RERANK_GATE_UPSTREAM_MAX_DOC_TOKENS` | `7500` | New with the GPU upstream: the **upstream's own** per-document input limit (`llama-server -c 8192` answers HTTP 500 above 8192), with 692 tokens of headroom because our token counter is not the model's tokenizer. It *clamps* the row above — the smaller of the two wins — so a cost policy of `0` ("send whole documents") cannot produce a refused request. Detail: GPU runbook §4. |
+| `RERANK_GATE_UPSTREAM_SCORE_TRANSFORM` | `none` | `none` keeps jina's numbers as they arrived. llama.cpp's `--reranking` server returns bge's **raw logit** (measured about -11 … +12), which LightRAG compares against `MIN_RERANK_SCORE`; `sigmoid` re-expresses it in `(0, 1)` strictly monotonically, so the order cannot change. Set it to `sigmoid` for the GPU profile. |
+| `RERANK_GATE_SHRINK_RETRY_ON_500` | `true` | If a batch is refused (the oversize case above), resend that batch **once** without its largest document — strictly smaller, so it cannot add load — and give the dropped document no opinion. A second refusal stops; the batch fails open. Timeouts never trigger it. |
+| `RERANK_GATE_TOTAL_TOKEN_BUDGET` | `20000` | The number that actually bound the macbookm1 profile: the per-question ceiling on the shared box, keeping the *shape* of today's ranking while capping the worst case. | **Off (`0`) on the GPU profile**, where cap × clamp is the ceiling and *measured* 204 707 tokens took about 15 s on the idle 2060 SUPER. Keep it on macbookm1 and set it from the measured ranking time in §5, not from theory. |
 | `RERANK_GATE_BATCH_SIZE` | `0` (one batch) | One request is today's shape, and merging scores across batches is only sound if the reranker scores each (query, document) pair independently. That is a property of `jina-reranker-v3-mlx` we have not measured, so it is off until it is measured. | Measure it: score 20 documents in one request, then in 5 requests of 4, and compare. Equal ⇒ batching is free and lowers oMLX's peak. |
 | `RERANK_GATE_CONCURRENCY` | `1` | The point of the change. macbookm1 serves LLM, embeddings and rerank from one process. | Only raise it when the reranker moves to its own host. |
 | `RERANK_GATE_QUEUE_LIMIT` | `8` | Past eight waiting questions the box is behind by minutes; a ninth caller deserves an honest opinion-free answer, not another ranking job. | Lower it if the query door's own timeout starts firing. |
@@ -97,6 +108,12 @@ document can never be read as a score for the whole one.
 
 Two containers change, and the two tokens must match. Everything below goes in `.env`,
 which both containers already read.
+
+**This block is the macbookm1 profile.** For sigma's GPU upstream use the checklist in
+[`rerank-gpu-runbook.md`](./rerank-gpu-runbook.md) §5 instead — different host, model id,
+`RERANK_GATE_UPSTREAM_SCORE_TRANSFORM=sigmoid`, per-document 7500, budget off, and a
+different timeout pair (120 / 180 rather than 900 / 960). The rules are the same on both:
+LightRAG's `RERANK_TIMEOUT` larger than ours, and `MIN_RERANK_SCORE=0.0`.
 
 ```bash
 # ── gateway-api: the gate ────────────────────────────────────────────────
@@ -161,7 +178,9 @@ measurement, and these are the five that decide it.
 1. **oMLX ranking time and refusals.** From the oMLX server log: seconds per
    `/v1/rerank` request and the count of 409/overloaded refusals, before vs after. The
    claim being tested is "≤ 20 000 tokens ranks in tens of seconds, not hundreds". If it
-   does not, lower `RERANK_GATE_TOTAL_TOKEN_BUDGET` and re-check quality.
+   does not, lower `RERANK_GATE_TOTAL_TOKEN_BUDGET` and re-check quality. For comparison,
+   the same 100 probes on the GPU upstream took 1.5–10 s per call at up to 240 000 tokens
+   — *measured*, and the reason that profile runs with the budget off.
 2. **What the bound actually cost**, from the gateway log (`{"event":"rerank_gate",...}`,
    one line per request): `candidates_in` vs `candidates_planned`, `dropped_by_cap`,
    `dropped_by_budget`, `documents_truncated`, `tokens_planned`, `token_counter`. If
@@ -169,12 +188,20 @@ measurement, and these are the five that decide it.
    doing the work — say so and resize the pair deliberately instead of drifting.
 3. **Fail-open rate**: count of `status=neutral_*` over `POST /internal/rerank/stats`
    (`gate.neutral_responses`) against `gate.requests`. Nonzero is not an outage — it is
-   the honest answer — but a rising count *is* the signal that macbookm1 is at capacity
-   and the fix is a separate reranker host, not a bigger budget.
+   the honest answer — but a rising count *is* the capacity signal. On the macbookm1
+   profile that used to mean "the box is full and needs a separate reranker host"; the GPU
+   profile is that host, so now it means sigma's server or card, and what you get back is
+   the pool order, which is the *measured* 87/100 baseline rather than a guess.
 4. **Answer and citation quality**: the eval probe set with the gate on vs reranking off,
-   plus the citation-order diff. Quality is the reason reranking exists; if the bounded
-   request changes the top citations, the budget is too small and §3's "what would change
-   it" column is the dial to turn.
+   plus the citation-order diff. **Answered offline on 2026-12-14** on the 100 answerable
+   probes (*measured*, evidence_in_context, same candidate pools): no rerank **87**,
+   jina-on-macbookm1 bounded **81** (2 probes gained, 8 lost), bge-on-sigma at 768 **88**,
+   bge whole-document **90**, with per-call wall times of 6.5–16 s (jina) against
+   0.97–2.24 s (bge-768) and 1.5–10 s (bge whole-document). Two conclusions: the reranker
+   mattered more than the budget (`RERANK_GATE_CANDIDATE_CAP` was not the binding quality
+   constraint on this probe set), and reranking was not worth having on jina at all. Source:
+   `agents/ops/scratch-parity/REPORT.md`, queue `qitem-20261214123325-735291dbc6997fcf`.
+   Still owed: the same replay **on production**, which is GPU runbook §6.7.
 5. **Cache value**: `cache.hits` / `cache.misses` / `rows` from
    `/internal/rerank/stats`. Expect real hits from Open WebUI re-asking the same question
    with the same retrieval; near-zero means the retrieval layer is not producing repeat

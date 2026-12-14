@@ -14,9 +14,13 @@ This directory contains the repo-local OPS control-plane docs for the GraphRAG h
    rank tens of thousands of tokens, the gate that bounds it (`POST /internal/rerank`), the
    three numbers that decide the cost and how they were chosen, how to turn it on across two
    containers, and the five measurements that say whether the budget is right
-6. [Operator evidence guide](./operator-evidence-guide.md)
-7. [Release readiness checklist](./release-readiness-checklist.md)
-8. [Templates](./templates/)
+6. [Rerank GPU runbook](./rerank-gpu-runbook.md) — the profile to deploy: bge-reranker-v2-m3
+   on sigma's RTX 2060 SUPER (90/100 measured, against 81 for jina-on-macbookm1 and 87
+   unreranked), the UUID-pinned llama.cpp server and systemd unit, the score transform and
+   document limits the gate applies for it, the `.env` checklist, measurements and rollback
+7. [Operator evidence guide](./operator-evidence-guide.md)
+8. [Release readiness checklist](./release-readiness-checklist.md)
+9. [Templates](./templates/)
 
 ## Usage
 
