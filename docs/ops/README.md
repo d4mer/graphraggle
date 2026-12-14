@@ -19,7 +19,8 @@ This directory contains the repo-local OPS control-plane docs for the GraphRAG h
    jina-on-macbookm1 and 87 unreranked), the GPU-pinned llama.cpp server
    (`CUDA_VISIBLE_DEVICES=<GPU UUID>` + `--device CUDA0` — a UUID in `--device` is rejected)
    and its systemd unit, the score transform and document limits the gate applies for it, the
-   `.env` checklist, measurements and rollback
+   `.env` checklist, measurements and rollback — including the **image tag rule**: build from a
+   tagged clone/bundle, pin `GATEWAY_IMAGE_TAG`, never `--build` in `~/rag-project` (§5)
 7. [Operator evidence guide](./operator-evidence-guide.md)
 8. [Release readiness checklist](./release-readiness-checklist.md)
 9. [Templates](./templates/)

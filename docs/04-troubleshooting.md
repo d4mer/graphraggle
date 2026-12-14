@@ -146,11 +146,22 @@ denied: requested access to the resource is denied
 ```
 
 Cause:
-1. compose tried to pull `local/rag-gateway:latest`
+1. compose tried to pull a `local/rag-gateway:<tag>` that is not present on the host. Since
+   2026-12-14 `compose.yml` reads `image: local/rag-gateway:${GATEWAY_IMAGE_TAG:-latest}`, so
+   the usual causes are `GATEWAY_IMAGE_TAG` naming a tag that was never built on this host, or
+   being unset while no `:latest` exists
 
 Fix:
-1. both `gateway-api` and `ingest-worker` must have `build:`
-2. both must have `pull_policy: never`
+1. `docker compose config | grep image:` — see which tag `gateway-api` and `ingest-worker` ask
+   for
+2. `docker images local/rag-gateway` — the tag must already exist locally. Build it per
+   `ops/rerank-gpu-runbook.md` §5 (from a tagged clone/bundle), or point `GATEWAY_IMAGE_TAG` at a
+   tag that exists, then recreate the named services
+3. both services must keep `pull_policy: never`, so compose never reaches for a registry. They
+   deliberately **no longer carry `build:`** in `compose.yml`; the build definition is in
+   `compose.build.yml` and is applied only when named. Do not treat putting `build:` back, or
+   running `--build` in the live tree, as the fix: that is exactly how a gateway missing the
+   deployed feature gets started and passes its health check
 
 ## Gateway health upstream error
 
@@ -217,7 +228,9 @@ Operational recovery:
 
 ```bash
 cd ~/rag-project
-podman compose up -d --build
+# recreate from the pinned image. Do not add --build here: this tree is not the tag the stack
+# runs (ops/rerank-gpu-runbook.md section 5)
+podman compose up -d --no-deps gateway-api ingest-worker
 ```
 
 Then re-upload the failed file and recheck:

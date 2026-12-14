@@ -206,7 +206,8 @@ same score cannot mix.
 ## 5. Deploy checklist (production `.env`)
 
 Both containers read the same `.env`. One command at the end; no image rebuild needed for a
-`.env`-only change (`docker compose up -d` recreates what changed).
+`.env`-only change (`docker compose up -d` recreates what changed — and since 2026-12-14 the
+compose file cannot rebuild the gateway images at all, which is the point of the next subsection).
 
 - [ ] sigma's server is up under the GPU-restricted unit (`Environment=CUDA_VISIBLE_DEVICES=
       <2060 UUID>` + `--device CUDA0`), `NRestarts` is 0, only the 2060's memory grew, and it
@@ -255,6 +256,11 @@ Both containers read the same `.env`. One command at the end; no image rebuild n
       on the first ask, `cache_hits` > 0 if you ask it twice.
 - [ ] Unauthenticated probe: `curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8020/internal/rerank`
       → `401`. With the token → `200`.
+- [ ] **The image is the code you think it is** (new since 2026-12-14, and the item that nearly
+      cost this deploy its own feature): `GATEWAY_IMAGE_TAG=<tag>` in `.env`, the tag exists on
+      the host (`docker images local/rag-gateway`), `docker compose config | grep image:` shows
+      that tag for `gateway-api` **and** `ingest-worker`, and nobody has run `--build` in
+      `~/rag-project`. Details and the build command: the next subsection.
 
 **`RERANK_ENABLED` — the decision, and why it stays off.** `RERANK_ENABLED` is the gateway's
 own *citation* reranker (`app/rerank.py`, reordering the answer's citations, bounded at 5 ×
@@ -265,6 +271,75 @@ to sigma: it works, but it costs a self-hop, and it competes for the gate's sing
 slot with the retrieval rerank it is meant to complement. So: leave it off, and if citation
 reranking is wanted later it should get its own variable rather than inherit this one.
 Reported rather than changed here because the gateway's citation path is outside this brief.
+
+### The image tag rule: never `--build` in the host's working tree
+
+Three lines, and they exist because of a real near-miss:
+
+1. **Build images from a tagged clone or bundle**, never from whatever tree happens to be on the
+   deployment host.
+2. **Pin the tag** — `GATEWAY_IMAGE_TAG=<tag>` in the host `.env`, which `compose.yml` reads as
+   `image: local/rag-gateway:${GATEWAY_IMAGE_TAG:-latest}`.
+3. **Never `docker compose build` / `up --build` in `~/rag-project`.**
+
+The deploy that produced this runbook nearly lost a feature to rule 3 (ops report
+`~/rag-project/scratch/rerank-gpu/REPORT.md`, deviation 4). `~/rag-project` on the Thinkpad is a
+working directory, **not a git checkout of master** — its `app/` did not contain
+`rerank_gate.py`. `compose.yml` used to carry `build: {context: ., dockerfile: Containerfile}`
+for `gateway-api` and `ingest-worker`, so an ordinary `up --build` there would have built and
+started a gateway **without the rerank gate production was about to depend on**, with a green
+`up`. Nothing errors, because nothing is wrong with the command — it faithfully builds the wrong
+tree.
+
+What the repo does about it now:
+
+* `compose.yml` has **no `build:` block** for either gateway service, and its tag is the
+  variable above. `pull_policy: never` stays, so compose will not go looking in a registry for a
+  local image.
+* The build definition lives in **`compose.build.yml`**, which compose only reads when you name
+  it — that is how you build on purpose, from a checkout of the tag you mean:
+
+  ```bash
+  cd ~/rag-project/scratch/<tag-checkout>
+  docker compose -f compose.yml -f compose.build.yml build
+  ```
+
+* `tests/test_compose_config.py` pins all of this: no `build:` in `compose.yml`, the tag is the
+  variable, `pull_policy: never` intact, `compose.build.yml` defines the builds and retags
+  nothing, and the installer keeps its own build path on purpose.
+
+The safety property is that the failure becomes loud. With no build block, a stray `--build` is
+ignored, and if the pinned tag is not present on the host, `pull_policy: never` makes compose
+**refuse to start the service**. A refused start is recoverable; a silently older gateway is not
+— it answers health checks while missing the thing you came to deploy.
+
+How this deploy actually built its image (Thinkpad, tag `rerank-gpu-1` = repo master
+`3778f71`; brief `agents/lead/briefs/ops-deploy-bge-rerank.md` Part B, bundle verified with
+`git bundle verify` there):
+
+```bash
+git clone --branch rerank-gpu-1 ~/rag-project/rerank-gpu-1.bundle \
+    ~/rag-project/scratch/rerank-gpu/src
+docker build -f ~/rag-project/Dockerfile \
+    -t local/rag-gateway:rerank-gpu-1 ~/rag-project/scratch/rerank-gpu/src
+```
+
+Then pin it and recreate only the named services (never whole-stack):
+
+```bash
+grep -n '^GATEWAY_IMAGE_TAG=' ~/rag-project/.env         # rerank-gpu-1
+docker compose config | grep -n 'image:'                 # shows the tag that will be used
+docker compose up -d --no-deps gateway-api ingest-worker
+docker inspect rag-gateway-api --format '{{.Config.Image}} {{.Image}}'   # tag + image id
+```
+
+Two things to know about those commands. The build used the **host's** `~/rag-project/Dockerfile`
+while this repo ships `Containerfile`; they are meant to describe the same image, and only one of
+them is under version control — worth closing, but it is not closed today. And retagging
+`:latest` to roll back (the old habit, still in older sections of the change log) now fights the
+pin: to roll back, point `GATEWAY_IMAGE_TAG` at a tag that exists on the host, or set `image:`
+directly, then recreate. `pull_policy: never` means the tag has to be there already — old images
+were kept on purpose.
 
 ### Rollback
 

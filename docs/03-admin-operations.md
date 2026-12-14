@@ -9,10 +9,30 @@ podman compose up -d
 
 ## Rebuild
 
+**Not from `~/rag-project`.** That directory is a working copy, not a checkout of the tag the
+stack runs, so a rebuild there builds whatever is on disk — on 2026-12-14 that would have
+quietly produced a gateway **without the rerank gate** production had just started using. The
+repo `compose.yml` no longer has a `build:` block for the two gateway services for exactly this
+reason; the build definition is in `compose.build.yml` and is used only when you name it.
+
 ```bash
-cd ~/rag-project
-podman compose up -d --build
+# 1. build from a checkout/bundle clone of the tag you mean (never from the live tree)
+cd ~/rag-project/scratch/<tag-checkout>
+podman compose -f compose.yml -f compose.build.yml build
+
+# 2. pin that tag on the host, then recreate the named services only
+grep -n '^GATEWAY_IMAGE_TAG=' ~/rag-project/.env      # e.g. rerank-gpu-1
+podman compose config | grep -n 'image:'              # shows what will actually run
+podman compose up -d --no-deps gateway-api ingest-worker
 ```
+
+`pull_policy: never` means the tag must already exist on the host; if it does not, the start
+**fails**, which is the point — a refused start beats a silently older gateway. Rule, the exact
+build command from the last deploy and rollback: `ops/rerank-gpu-runbook.md` §5. (Production runs
+on `docker`; the verbs below are the same either way — see `05-known-good-config.md`.)
+
+If nothing changed except configuration, you do not need a rebuild: `podman compose up -d` (or
+`restart`) recreates from the pinned image.
 
 ## Stop
 

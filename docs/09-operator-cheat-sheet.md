@@ -18,9 +18,14 @@ podman compose down
 
 ## Rebuild
 
+Do **not** rebuild from `~/rag-project`: it is a working copy, not a checkout of the running tag,
+and `--build` there ships whatever is on disk. Build from a tagged clone, pin the tag in `.env`
+(`GATEWAY_IMAGE_TAG`), recreate named services only. Full rule: `ops/rerank-gpu-runbook.md` §5.
+
 ```bash
-cd ~/rag-project
-podman compose up -d --build
+cd ~/rag-project/scratch/<tag-checkout>
+podman compose -f compose.yml -f compose.build.yml build
+cd ~/rag-project && podman compose up -d --no-deps gateway-api ingest-worker
 ```
 
 ## Upload A File
