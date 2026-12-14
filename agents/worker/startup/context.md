@@ -1,6 +1,6 @@
 # worker — startup context
 
-Updated: 2026-12-14 ~16:30Z, after the lead merged gate-bge and I cleaned up.
+Updated: 2026-12-14 ~17:00Z, after handing back the GPU-runbook docs fix.
 
 ## Identity / first moves after a restart
 
@@ -29,6 +29,12 @@ Nothing in my queue: `rig queue list --owned` → `[]`,
   `fafa765` docs, plus my context commit `1b2c21a`). Worktree `../graphraggle-gate-bge`
   removed and branch `worker/gate-bge` deleted with `git branch -d` (which proves the merge).
   Report kept at `/home/maverick/work/patches/gate-bge/handoff-body.md`.
+* **GPU-runbook docs fix — handed back, awaiting merge.** Row
+  `qitem-20261214163858-e6efa92f6fa496cd`, branch `worker/gpu-docs-fix`, worktree
+  `/home/maverick/work/graphraggle-gpu-docs`, one commit `80117f9` (docs only, 1897/2/330).
+  Report: `/home/maverick/work/patches/gpu-docs/handoff-body.md`. After the merge:
+  `git -C /home/maverick/work/graphraggle worktree remove ../graphraggle-gpu-docs` and
+  `git -C /home/maverick/work/graphraggle branch -d worker/gpu-docs-fix`.
 * **New on master, not mine:** brief `86b7185` — *ops* deploys bge rerank (sigma GPU service +
   gate image `rerank-gpu-1` + production settings), operator GO. If the deploy finds a gate
   problem, that work will come back here; the gate facts are in
@@ -51,6 +57,19 @@ Docs: `docs/ops/rerank-gpu-runbook.md` (server unit pinned by GPU UUID, `.env` c
 rollback, 7 post-deploy measurements). **Still dark** — `RERANK_GATE_ENABLED=false`, gate
 stays off until the operator says deploy.
 
+## Facts the deploy proved (do not re-derive)
+
+* This llama-server **rejects a GPU UUID in `--device`** (`invalid device: GPU-…`). Pin with
+  `Environment=CUDA_VISIBLE_DEVICES=<2060 SUPER UUID>` + `--device CUDA0`.
+* `/v1/rerank` **echoes the request's `model` field** (file path if omitted) and **401s without
+  the bearer key**. The model id is therefore ours: `bge-reranker-v2-m3-Q8_0` in both
+  `RERANK_MODEL` and `RERANK_GATE_MODEL`, never a path (it keys the score cache).
+* Deployed sigma unit settings: `Restart=always RestartSec=5 Nice=10`, port 8083,
+  `--api-key-file ~/rag-rerank/.key`.
+* Production deploy: operator GO, gateway images `local/rag-gateway:rerank-gpu-1` (tag
+  `rerank-gpu-1` = master `3778f71`), brief `agents/lead/briefs/ops-deploy-bge-rerank.md`.
+  Ops report lives on the Thinkpad: `~/rag-project/scratch/rerank-gpu/REPORT.md`.
+
 ## Open items I reported but did not touch (lead's call)
 
 1. `RERANK_ENABLED` (gateway citation reranker, `app/rerank.py` → `app/api.py:1656`) reads the
@@ -58,8 +77,11 @@ stays off until the operator says deploy.
    the real fix is its own variable.
 2. Model sha256 recorded abbreviated (`a43c7c9b…aa1d3`); full value lives in
    `~/rag-rerank/REPORT.md` on sigma.
-3. The gate has never made a real call to llama.cpp — deploy checklist ends with the two
-   checks that prove it.
+3. **Deploy brief `86b7185` still contradicts the corrected docs** (flagged in the docs-fix
+   handoff, not edited by me): C3 says set the model ids to "the model id the server reports"
+   — that can put a **path** in `RERANK_MODEL`/`RERANK_GATE_MODEL` and make the cache key
+   path-bound; A1 says `Restart=on-failure` where the runbook now documents `always`. Worth
+   checking the deployed `.env` reads `bge-reranker-v2-m3-Q8_0` in both places.
 4. `scripts/install_rag_stack.sh` still bakes `LLM_MODEL=qwen3.6-35b` (lead: "noted, not now").
 5. Structure chunker has no size budget — the permanent fix for 7500-token rerank documents.
 
