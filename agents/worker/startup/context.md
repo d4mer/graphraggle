@@ -1,6 +1,6 @@
 # worker — startup context
 
-Updated: 2026-12-14, after handing back qitem-20261214134422-76710586744c9f91.
+Updated: 2026-12-14 ~16:30Z, after the lead merged gate-bge and I cleaned up.
 
 ## Identity / first moves after a restart
 
@@ -13,25 +13,26 @@ rig queue inbox-pending
 Then read this file. Repo: `/home/maverick/work/graphraggle` (cwd). Venv: `.venv/` (Python
 3.14, no tiktoken → our token counter is a conservative overcount).
 Tests: `.venv/bin/python -m pytest tests/ -q`.
-**origin/master baseline after this task: 1871 passed / 2 skipped / 330 subtests.** My branch
-`worker/gate-bge` is at 1897 / 2 / 330.
+**Current baseline (`origin/master` = local `master`, checked 16:25Z): 1897 passed /
+2 skipped / 2 warnings / 330 subtests.** Verify before comparing numbers after any merge.
 
 ## State of play
 
-All assigned work is handed back. Nothing in my queue is open as of this write.
+Nothing in my queue: `rig queue list --owned` → `[]`,
+`rig queue inbox-pending worker@graphraggle` → `[]`. Waiting for the next assignment.
 
 * processed folder — merged (older)
 * LLM fallback + keyword fix — merged `8f557d0`
 * qwen4-35b primary / sigma fallback — merged `119f75e`
-* bounded-cost rerank gate — merged `0f242bc` (1871/2/330)
-* **bge GPU upstream for the gate — handed back, awaiting lead merge.** Branch
-  `worker/gate-bge`, worktree `/home/maverick/work/graphraggle-gate-bge`, commits `6858a0b`
-  (code+tests) and `fafa765` (docs+docs tests), based on `origin/master` `ce25aad`.
-  Report: `/home/maverick/work/patches/gate-bge/handoff-body.md`.
-  I left the worktree and branch in place (the lead integrates and pushes). After the merge:
-  `git -C /home/maverick/work/graphraggle worktree remove ../graphraggle-gate-bge` and
-  `git -C /home/maverick/work/graphraggle branch -d worker/gate-bge` (safe only once
-  `git branch -d` proves it merged).
+* bounded-cost rerank gate — merged `0f242bc`
+* **bge GPU upstream for the gate — MERGED as `3778f71`** (commits `6858a0b` code+tests,
+  `fafa765` docs, plus my context commit `1b2c21a`). Worktree `../graphraggle-gate-bge`
+  removed and branch `worker/gate-bge` deleted with `git branch -d` (which proves the merge).
+  Report kept at `/home/maverick/work/patches/gate-bge/handoff-body.md`.
+* **New on master, not mine:** brief `86b7185` — *ops* deploys bge rerank (sigma GPU service +
+  gate image `rerank-gpu-1` + production settings), operator GO. If the deploy finds a gate
+  problem, that work will come back here; the gate facts are in
+  `docs/ops/rerank-gpu-runbook.md` and the numbers in the change-log entry of 2026-12-14.
 
 ## What the bge change is (one paragraph, for the next seat)
 
