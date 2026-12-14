@@ -216,13 +216,46 @@ class TestNeverFailsUpward(EndpointCase):
         self.assertEqual([item["index"] for item in body["results"]], [0, 1, 2])
         self.assertEqual(len(self.stub.requests), 2, "exactly one pause-and-retry")
 
-    def test_a_500_is_not_retried_and_still_answers_200(self):
-        self.stub.script = [(500, {"error": "boom"})]
-        response = self.lighrag_post(["first", "second"])
+    def test_a_500_that_cannot_shrink_is_not_retried_and_still_answers_200(self):
+        # One document in the request: there is nothing to drop, so a 500 is the end of it.
+        self.stub.script = [(500, {"error": "document exceeds the model's maximum input length"})]
+        response = self.lighrag_post(["only one"])
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["gate"]["status"], "neutral_upstream_failed")
+        body = response.json()
+        self.assertEqual(body["gate"]["status"], "neutral_upstream_failed")
         self.assertEqual(len(self.stub.requests), 1)
+        self.assertEqual([item["index"] for item in body["results"]], [0])
+
+    def test_a_500_that_can_shrink_resends_smaller_and_the_answer_is_still_200(self):
+        # The bge upstream refuses per document. From the caller's side nothing changed:
+        # 200, one entry per document it sent, and the refused one carries no opinion.
+        self.stub.script = [
+            (500, {"error": "document exceeds the model's maximum input length"}),
+            (200, {"results": [{"index": 0, "relevance_score": 2.4}]}),
+        ]
+        short = "short passage about freight"
+        long_doc = "alpha bravo charlie delta " * 300
+        response = self.lighrag_post([short, long_doc])
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["gate"]["status"], "scored")
+        self.assertTrue(body["gate"]["oversized_retry"])
+        self.assertEqual(len(self.stub.requests), 2)
+        self.assertNotIn(long_doc, self.stub.requests[1]["documents"])
+        self.assertEqual(len(body["results"]), 2)
+        self.assertEqual(body["results"][0]["index"], 0)
+
+    def test_an_upstream_that_always_500s_answers_200_after_one_shrink(self):
+        self.stub.script = [(500, {"error": "boom"})]
+        response = self.lighrag_post(["a", "b", "c", "d"])
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["gate"]["status"], "neutral_upstream_failed")
+        self.assertEqual(len(self.stub.requests), 2, "one shrink, then stop")
+        self.assertEqual([item["index"] for item in body["results"]], [0, 1, 2, 3])
 
     def test_a_reranker_that_is_down_answers_200(self):
         async def refusing(request: httpx.Request) -> httpx.Response:

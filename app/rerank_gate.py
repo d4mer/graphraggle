@@ -31,7 +31,20 @@ The three rules this module exists to enforce
    - LightRAG's retry, or the user asking again - is then a cache hit instead of a second
    400 s ranking. A caller that arrives while more than `RERANK_GATE_QUEUE_LIMIT` are
    already waiting gets neutral scores immediately rather than joining the queue.
-3. **At most one pause-and-retry, and only on 409.** Everything else is a single attempt.
+3. **At most two kinds of retry, one of each, never the same payload into a refusal.**
+   A 409 buys one pause and one identical resend (the documents were fine, the box was
+   not). A 500 buys one *smaller* resend with the batch's largest document dropped, because
+   the upstreams we actually have refuse per document, not per request - and the dropped
+   document then sits in the neutral tail in the caller's order instead of costing the
+   question its whole ranking. Everything else is a single attempt.
+4. **Speak the upstream's units.** A rerank endpoint owes an ordering, not a scale:
+   jina-shaped servers return 0..1, llama.cpp's bge-reranker-v2-m3 server returns a raw
+   logit (measured about -11 .. +12). `RERANK_GATE_UPSTREAM_SCORE_TRANSFORM` says which,
+   `sigmoid` maps logits into (0, 1) strictly monotonically so LightRAG's
+   `MIN_RERANK_SCORE` comparison keeps meaning something, and the cache keeps the
+   upstream's own number so the expression can change without invalidating it.
+   `RERANK_GATE_UPSTREAM_MAX_DOC_TOKENS` states the per-document input limit the upstream
+   will actually accept and clamps the cost policy to it.
 
 Nothing here is enabled by default: `RERANK_GATE_ENABLED` is false and with it off no
 endpoint is served, so an unconfigured host behaves exactly as it did before.
@@ -53,10 +66,12 @@ from .rerank_plan import (
     DEFAULT_CANDIDATE_CAP,
     DEFAULT_MAX_TOKENS_PER_DOC,
     DEFAULT_TOTAL_TOKEN_BUDGET,
+    TRANSFORM_NONE,
     assemble_results,
     merge_batch_scores,
     plan_rerank,
     plan_stats,
+    transform_scores,
 )
 from .rerank import build_rerank_url
 
@@ -76,6 +91,12 @@ STATUS_EMPTY = "empty_input"
 # cache-key label on purpose: a score produced under it can never be read as a score for
 # a named reranker.
 DEFAULT_MODEL_LABEL = "unspecified-model"
+
+# llama.cpp's bge-reranker-v2-m3 server refuses (HTTP 500) any single document longer than
+# 8192 tokens, and that limit is per document, not per request - total request tokens are
+# not limited there at all. 7500 is the shipped clamp: it leaves 692 tokens of headroom
+# under the hard limit, which is what the counter's uncertainty has to live in.
+DEFAULT_UPSTREAM_MAX_DOC_TOKENS = 7500
 
 
 @dataclass
@@ -99,6 +120,17 @@ class GateSettings:
     retry_pause_seconds: float = 15.0
     concurrency: int = 1
     queue_limit: int = 8
+    # A fact about the upstream, not a cost policy: llama.cpp's bge-reranker-v2-m3 server
+    # answers HTTP 500 for a single document over 8192 tokens. It clamps
+    # `max_tokens_per_doc` (the smaller wins) instead of competing with it.
+    upstream_max_doc_tokens: int = DEFAULT_UPSTREAM_MAX_DOC_TOKENS
+    # How the upstream expresses relevance: `none` for a jina-shaped 0..1 score, `sigmoid`
+    # for a raw logit (bge on llama.cpp: about -11 .. +12). Applied on the way out, so the
+    # cache keeps the upstream's own number.
+    score_transform: str = TRANSFORM_NONE
+    # One smaller retry when a whole batch is refused with 500, dropping the document most
+    # likely to have caused it. Off means today's behaviour: the batch fails open.
+    shrink_retry_on_500: bool = True
     cache_path: str | None = None
     cache_max_rows: int = 20000
     cache_ttl_days: int = 30
@@ -130,6 +162,15 @@ class RerankGate:
             "neutral_responses": 0,
             "queue_rejects": 0,
             "internal_errors": 0,
+            "http_500": 0,
+            "retries_500_shrink": 0,
+            "documents_dropped_oversized": 0,
+            # Responses whose reported scores are outside [0, 1]. A rerank score is meant to
+            # be a probability-like number, and LightRAG compares it against
+            # `MIN_RERANK_SCORE`. Almost always this counter moving means the upstream is
+            # reporting raw logits while `RERANK_GATE_UPSTREAM_SCORE_TRANSFORM` is still
+            # `none` - i.e. someone swapped the reranker and not the config.
+            "scores_out_of_band": 0,
         }
         if cache is not None:
             self.cache: RerankCache | None = cache
@@ -171,10 +212,11 @@ class RerankGate:
         model = model or self.settings.model or DEFAULT_MODEL_LABEL
         self.counters["models"] = self.counters.get("models", set()) | {model}
         total = len(documents)
+        per_doc, doc_limit = self._doc_token_limit()
         plan = plan_rerank(
             documents,
             candidate_cap=self.settings.candidate_cap,
-            max_tokens_per_doc=self.settings.max_tokens_per_doc,
+            max_tokens_per_doc=per_doc,
             total_token_budget=self.settings.total_token_budget,
             batch_size=self.settings.batch_size,
         )
@@ -186,6 +228,14 @@ class RerankGate:
             "batches_called": 0,
             "status": None,
             "fallback_reason": None,
+            # Both numbers, always: an operator who set 768 and got 768 needs to see that,
+            # and an operator who set 0 ("no per-document policy") against a bge upstream
+            # needs to see the 7500 clamp that saved the request from an HTTP 500.
+            "max_tokens_per_doc": self.settings.max_tokens_per_doc,
+            "max_tokens_per_doc_applied": per_doc,
+            "upstream_max_doc_tokens": doc_limit,
+            "score_transform": self.settings.score_transform,
+            "oversized_retry": False,
         })
 
         if total == 0:
@@ -242,6 +292,24 @@ class RerankGate:
 
     # ── upstream ───────────────────────────────────────────────────────────
 
+    def _doc_token_limit(self) -> tuple[int, int]:
+        """(per-document bound actually applied, upstream's hard limit).
+
+        `upstream_max_doc_tokens` is a fact about what the upstream tolerates, so it clamps
+        the cost policy rather than competing with it: the smaller of the two wins, and a 0
+        on either side means "not configured". With the shipped defaults and the shipped
+        768-token policy, the clamp is invisible; set the policy to 0 ("send whole
+        documents", which is what the bge-full arm of the parity run did) and 7500 is what
+        keeps a 7 500-token chunk from becoming an HTTP 500.
+        """
+        policy = self.settings.max_tokens_per_doc or 0
+        limit = self.settings.upstream_max_doc_tokens or 0
+        if limit <= 0:
+            return policy, 0
+        if policy <= 0:
+            return limit, limit
+        return min(policy, limit), limit
+
     async def _call_batches(self, plan, misses, scores: dict[int, float], stats,
                             qkey: str, model: str, query: str):
         # Map plan positions to batch-local positions, because that is what the rerank
@@ -254,10 +322,9 @@ class RerankGate:
         for batch_number in sorted(by_batch):
             members = by_batch[batch_number]
             batch_docs = plan.batches[batch_number]
-            batch_texts = [batch_docs[local].text for local, _, _ in members]
             try:
-                batch_scores = await self._call_one(query, batch_texts, stats, model,
-                                                    members, qkey)
+                batch_scores = await self._call_one(query, batch_docs, members, stats,
+                                                    model, qkey)
             except _UpstreamFailed as exc:
                 stats["fallback_reason"] = stats["fallback_reason"] or exc.reason
                 continue          # the rest of the batches are still worth trying
@@ -280,37 +347,60 @@ class RerankGate:
             offset += len(batch)
         return len(plan.batches) - 1, 0
 
-    async def _call_one(self, query: str, documents: Sequence[str], stats,
-                        model: str, members, qkey: str) -> list[tuple[int, float]]:
+    async def _call_one(self, query: str, batch_docs, members, stats,
+                        model: str, qkey: str) -> list[tuple[int, float]]:
         """Run one batch upstream, shielded, returning (plan position, score) pairs.
 
         The work lives in its own task rather than in this coroutine on purpose: the
         scores are written to the cache *by that task*, so a caller that stops waiting
         (LightRAG gives up at `RERANK_TIMEOUT`) cannot cancel a ranking that is already
-        running. macbookm1 finishes it once, the next attempt reads it from the cache.
+        running. The reranker finishes it once, the next attempt reads it from the cache.
         """
         task = asyncio.ensure_future(
-            self._attempt(query, documents, stats, model, members, qkey)
+            self._attempt(query, batch_docs, members, stats, model, qkey)
         )
         self._inflight.add(task)
         task.add_done_callback(self._inflight.discard)
         return await asyncio.shield(task)
 
-    async def _attempt(self, query: str, documents: Sequence[str], stats,
-                       model: str, members, qkey: str) -> list[tuple[int, float]]:
-        """One upstream call, serialised, tried at most twice (409 only)."""
+    async def _attempt(self, query: str, batch_docs, members, stats,
+                       model: str, qkey: str) -> list[tuple[int, float]]:
+        """One batch upstream, serialised, at most three requests.
+
+        Two kinds of retry exist here and each happens at most once, so the worst case for
+        a batch is three requests - and never a retry of an identical payload into a box
+        that is refusing work:
+
+        * **409** (busy): pause, then send the same thing once. The documents are fine, the
+          box was not.
+        * **500** (a document the upstream would not accept): drop the largest document in
+          the batch and send the rest, which is smaller than what was just refused. The
+          dropped document gets no score, so it lands in the neutral tail in the caller's
+          own order rather than poisoning the question.
+        """
         async with self._semaphore:
-            payload: dict[str, Any] = {"query": query, "documents": list(documents)}
-            if model != DEFAULT_MODEL_LABEL:
-                payload["model"] = model
             url = build_rerank_url(self.settings.upstream_host or "")
             headers = {"Content-Type": "application/json"}
             if self.settings.upstream_api_key:
                 headers["Authorization"] = f"Bearer {self.settings.upstream_api_key}"
 
-            attempt = 0
+            # `current` IS the request: (local index in this request, plan position,
+            # document key). A shrink rebuilds it and renumbers, because the endpoint's
+            # `index` refers to the list it was just handed.
+            current = list(members)
+            paused_on_409 = False
+            shrank = False
+            # Counted once per batch of the plan, whatever the retries below do: the pair
+            # `batches_called` / `upstream_calls` is how an operator tells "one batch, sent
+            # twice" apart from "two batches", and both look like work to a lone counter.
+            stats["batches_called"] += 1
             while True:
-                attempt += 1
+                payload: dict[str, Any] = {
+                    "query": query,
+                    "documents": [batch_docs[local].text for local, _, _ in current],
+                }
+                if model != DEFAULT_MODEL_LABEL:
+                    payload["model"] = model
                 try:
                     status, body = await self._post(url, payload, headers)
                 except httpx.HTTPError as exc:
@@ -321,40 +411,96 @@ class RerankGate:
 
                 self.counters["upstream_calls"] += 1
                 stats["upstream_calls"] += 1
-                stats["batches_called"] += 1
+                self._note_usage(body, stats)
 
-                if status == 409 and attempt == 1:
+                if status == 409 and not paused_on_409:
                     # One pause, one retry, then we say nothing. The alternative -
                     # re-submitting into a busy box - is the failure mode this whole
                     # change exists to remove.
+                    paused_on_409 = True
                     self.counters["http_409"] += 1
                     self.counters["retries_409"] += 1
                     await self._sleeper(self.settings.retry_pause_seconds)
+                    continue
+                if (status == 500 and self.settings.shrink_retry_on_500
+                        and not shrank and len(current) > 1):
+                    # Counted as the refusal it was, even though the batch recovered: an
+                    # operator reading `retries_500_shrink` alone cannot tell a refusal that
+                    # was recovered from one that was never attempted.
+                    self.counters["http_500"] += 1
+                    stats["http_500_responses"] = stats.get("http_500_responses", 0) + 1
+                    shrank = True
+                    current = self._drop_largest(current, batch_docs, stats)
                     continue
                 if status != 200:
                     self.counters["upstream_failures"] += 1
                     if status == 409:
                         self.counters["http_409"] += 1
                         raise _UpstreamFailed("http_409_after_retry")
+                    if status == 500:
+                        self.counters["http_500"] += 1
                     raise _UpstreamFailed(f"http_{status}")
 
                 parsed = _parse_scores(body)
                 if not parsed:
                     raise _UpstreamFailed("empty_or_unparseable_results")
-                # Map batch-local indices back to the caller's documents and store them in
-                # the same breath: this is the last step that a caller walking away can no
-                # longer undo, which is exactly what it needs to be.
+                # `index` in a rerank response is a position in the list we just sent, so
+                # it is read positionally out of `current` - not matched against a stored
+                # local index. That distinction only bites after a shrink, where the payload
+                # is shorter than the batch, and getting it wrong would score the wrong
+                # documents rather than failing: a wrong score is the worst outcome here.
                 scored: dict[str, float] = {}
                 out: list[tuple[int, float]] = []
                 for local_out, score in parsed:
-                    for local, position, key in members:
-                        if local == local_out:
-                            out.append((position, score))
-                            scored[key] = score
-                            break
+                    if 0 <= local_out < len(current):
+                        _batch_local, position, key = current[local_out]
+                        out.append((position, score))
+                        scored[key] = score
                 if self.cache is not None and scored:
+                    # Stored as the UPSTREAM expressed them. A score is a fact about a
+                    # (query, document, model) triple; the transform is how we choose to
+                    # report it, and changing that must not require flushing the cache.
                     self.cache.store(qkey, scored)
                 return out
+
+    def _drop_largest(self, current, batch_docs, stats):
+        """Remove the batch's largest document from the resend list.
+
+        No renumbering: `current` is kept in payload order and the response is read
+        positionally, so removing an entry cannot misattribute a later score.
+        """
+        worst = max(range(len(current)), key=lambda i: batch_docs[current[i][0]].tokens)
+        dropped_local, _ = current[worst][0], current[worst][1]
+        del current[worst]
+        self.counters["retries_500_shrink"] += 1
+        self.counters["documents_dropped_oversized"] += 1
+        stats["oversized_retry"] = True
+        stats["oversized_dropped_tokens"] = batch_docs[dropped_local].tokens
+        stats.setdefault("oversized_dropped_indices", []).append(
+            batch_docs[dropped_local].index
+        )
+        return current
+
+    @staticmethod
+    def _note_usage(body: Any, stats) -> None:
+        """Record the upstream's own token accounting, when it reports any.
+
+        This is the only number in the log that comes from the reranker's tokenizer rather
+        than ours, and it is what turns "our counter is conservative" from an assertion
+        into something an operator can read off one request: compare `tokens_planned` with
+        `upstream_total_tokens` on the same line.
+        """
+        if not isinstance(body, dict):
+            return
+        usage = body.get("usage")
+        if not isinstance(usage, dict):
+            return
+        for source, target in (("total_tokens", "upstream_total_tokens"),
+                               ("prompt_tokens", "upstream_prompt_tokens")):
+            value = usage.get(source)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            stats[target] = int(stats.get(target, 0) + int(value))
 
     async def _post(self, url: str, payload: dict, headers: dict):
         async with httpx.AsyncClient(timeout=self.settings.upstream_timeout,
@@ -373,9 +519,21 @@ class RerankGate:
             return self._neutral(stats, total, plan.indices, top_n,
                                  stats.get("fallback_reason") or "no_scores",
                                  STATUS_NEUTRAL_UPSTREAM)
-        results = assemble_results(total, scores, plan.indices, top_n=top_n)
+        # The transform is the last thing that touches a score, and it happens here rather
+        # than when the response was parsed so that the cache keeps the upstream's own
+        # units: a score is a fact about (query, document, model), and how we express it is
+        # ours to change without invalidating it. The neutral tail is then built BELOW the
+        # lowest reported score, which is what keeps a document the reranker never saw from
+        # overtaking one it scored - in the units the caller is actually reading.
+        reported = transform_scores(scores, self.settings.score_transform)
+        stats["scored"] = len(reported)
+        outside = sum(1 for score in reported.values() if not 0.0 <= score <= 1.0)
+        if outside:
+            stats["scores_out_of_band"] = outside
+            self.counters["scores_out_of_band"] += 1
+        results = assemble_results(total, reported, plan.indices, top_n=top_n)
         stats["results_out"] = len(results)
-        stats["neutral_tail"] = len(results) - len(scores)
+        stats["neutral_tail"] = len(results) - len(reported)
         self._log(stats)
         return GateOutcome(results=results, stats=stats)
 

@@ -1567,3 +1567,106 @@ fails, and so does a documented line the code does not have. Two of them found r
 while being written: `RerankCache.__init__` let an `OSError` (a read-only `state/`) escape
 into the request path, and the row cap was only enforced every 32 stores, which made it a
 bound of `max_rows + 32` rather than `max_rows`.
+
+## 2026-12-14 — the rerank gate learns a GPU upstream: bge-reranker-v2-m3 on sigma
+
+Reranking is off in production because jina-reranker-v3 on macbookm1 costs 6.5–16 s per
+bounded call, and the offline replay of the 100 answerable probes says it was not worth it:
+**81/100 with jina against 87/100 with no reranking at all** (2 probes gained, 8 lost). The
+same probes through bge-reranker-v2-m3 (Q8_0, GGUF) on sigma's idle RTX 2060 SUPER scored
+**88/100 at 768 tokens per document (0.97–2.24 s) and 90/100 with whole documents
+(1.5–10 s)**. That is the first reranking configuration measured *ahead* of the pool order,
+so the gate gained what it needs to talk to a llama.cpp reranker instead of oMLX's.
+Source: `agents/ops/scratch-parity/REPORT.md`, queue `qitem-20261214123325-735291dbc6997fcf`;
+speed test in `~/rag-rerank/REPORT.md` on sigma. Everything below is **still dark** —
+`RERANK_GATE_ENABLED=false`, and the new transform defaults to `none`, so an unconfigured
+host behaves exactly as it did an hour ago.
+
+**Three settings** (`app/config.py`, all documented and pinned to `docs/05-known-good-config.md`
+in both directions):
+
+```bash
+RERANK_GATE_UPSTREAM_MAX_DOC_TOKENS=7500   # the upstream's own input limit; it clamps the cost policy
+RERANK_GATE_UPSTREAM_SCORE_TRANSFORM=none  # `sigmoid` for a logit-returning upstream
+RERANK_GATE_SHRINK_RETRY_ON_500=true       # one strictly-smaller resend when a batch is refused
+```
+
+**What each one is for.**
+
+* **Score transform** (`sigmoid`/`transform_scores` in `app/rerank_plan.py`). llama.cpp's
+  `--reranking` server returns the model's **raw logit** — measured about -11 … +12 — and
+  LightRAG feeds `relevance_score` straight into its sort and into `MIN_RERANK_SCORE`
+  comparisons. A logit of `-3` compared to a threshold of `0.0` is not the statement anyone
+  means. `sigmoid` maps to `(0, 1)` strictly monotonically, so it re-expresses the ordering
+  without changing it, which is also what keeps the neutral tail inside the reported range.
+  **The cache keeps the upstream's number, not the transformed one**: a score is a fact about
+  (query, document, model), and how we express it is ours to change — flipping `none` →
+  `sigmoid` on a running host needs no cache flush, and the two expressions cannot mix.
+* **Per-document limit.** `-c 8192` makes 8192 a hard input limit *per document* (above it:
+  HTTP 500), while total request tokens are not limited — measured 100 × 2500 = 204 707
+  tokens in about 15 s on the idle card. 7500 leaves 692 tokens because our token counter is
+  not the model's tokenizer. It **clamps** `RERANK_GATE_MAX_TOKENS_PER_DOC` (smaller wins),
+  so setting the cost policy to `0` — "send whole documents", the measured-best arm — cannot
+  produce a refused request. Inert at the shipped `768`; it only binds when the policy is
+  looser than the upstream.
+* **One smaller resend on a refusal.** After an HTTP 500 the gate resends that batch **once,
+  without its largest document** — strictly smaller than the payload just refused, so it
+  cannot add load — reads the response positionally, and returns the dropped document with no
+  opinion in the caller's own order. A second refusal stops the attempts and the batch fails
+  open. Timeouts deliberately never trigger it: a timeout says nothing about the documents,
+  and resending into a possibly-still-running ranking is the duplicate-work pattern the gate
+  exists to remove. Switching the flag off makes a refusal fail open on the spot.
+
+**Counting, because the config mistakes here are silent.** Four counters: `http_500`,
+`retries_500_shrink`, `documents_dropped_oversized`, and `scores_out_of_band` (nonzero means
+reported scores left `[0, 1]`, which in practice means somebody swapped the upstream and not
+the transform). The response's `usage.total_tokens` is now logged as
+`upstream_total_tokens`, next to our own `tokens_planned`, which is the calibration between
+two different tokenizers on one line per request.
+
+**Neutral scores got honest about negative numbers** (`_neutral_tail`). "Strictly below every
+real score" and "never negative" cannot both hold once the upstream reports logits, so: when
+the lowest real score is positive (jina-shaped, and everything a sigmoid produces) the tail is
+squeezed into `(0, lowest)`; when it is not — only reachable with a logit upstream and the
+transform left at `none` — the tail goes strictly below it and is allowed to go negative,
+because tying it at `0.0` would let an unscored document outrank one the reranker actively
+disliked. The transform is applied **before** assembly, so the ordering guarantee holds after
+conversion, not just before it; there is a test for exactly that, and it fails if the two
+steps are swapped.
+
+**Docs.** New `docs/ops/rerank-gpu-runbook.md`: the measurement table, the UUID-pinned
+`llama-server` invocation (pin by UUID, not by `CUDA2` — enumeration order is not ours to
+own) with a systemd user unit and `loginctl enable-linger`, the model's repository/path/sha
+and Apache-2.0 licence, what the gate does differently for this upstream, a `.env` deploy
+checklist, rollback in three steps, and seven post-deploy measurements. `docs/05`'s
+"to turn it on" block is now that GPU profile rather than macbookm1/jina, and
+`ops/rerank-cost-runbook.md` has its speculations replaced by the measurement where the
+measurement exists (per-document truncation: 88 → 90 for 4× the time; total budget: off on
+the GPU profile, still 20 000 on macbookm1). A new drift test asserts the documented profile
+obeys its own rules: transform set, `MIN_RERANK_SCORE=0.0`, budget off, our timeout below
+LightRAG's, and no documented env line that matches nothing either container reads.
+
+**What it costs.** Three more settings to reason about, one more document to keep true, and
+a retry path that did not exist — bounded at one resend per batch, only on a status that
+proves the payload was rejected before ranking.
+
+**Not done, and said plainly.** The gate has **never talked to llama.cpp**: everything above
+comes from the ops seat's report and the response shape it recorded, and the deploy checklist
+ends with the two checks that prove it on a real question. The model's sha256 is recorded in
+the runbook **abbreviated** (`a43c7c9b…aa1d3`) because that is how it reached this repo; the
+runbook says to complete it from sigma's report rather than deploy against a sha nobody can
+finish. `RERANK_ENABLED` (the gateway's own citation reranker) reads **the same
+`RERANK_BINDING_HOST`** that must now point at the gate, since both containers read one
+`.env` — turning it on makes rag-gateway POST to itself and then on to sigma, competing with
+retrieval for the gate's single upstream slot. The runbook records the decision to leave it
+`false`; changing the gateway's citation path to have its own variable is outside this brief
+and is reported rather than done. The structure chunker still has no size budget.
+
+Suite: `1897 passed, 2 skipped, 330 subtests passed` (base `0f242bc`: 1871 / 2 / 330). 26 new
+tests: `tests/test_rerank_gate.py` (oversize clamp, shrink retry including a second refusal
+and the flag-off case, timeout handling and non-resubmission, score transform end to end,
+neutral tail never outranking a scored document after conversion, usage accounting),
+`tests/test_rerank_plan.py` (sigmoid monotonicity and overflow safety, transform purity,
+both neutral-tail regimes), `tests/test_rerank_gate_endpoint.py` (a 500 that cannot shrink, a
+500 that can, an upstream that always refuses — all still HTTP 200), and
+`tests/test_docs_defaults_match_config.py` (the profile-consistency assertions above).

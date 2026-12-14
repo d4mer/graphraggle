@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -310,6 +310,27 @@ class Settings(BaseSettings):
     # (query, document) pair independently, which is a stack2 measurement, not an
     # assumption (docs/ops/rerank-cost-runbook.md).
     rerank_gate_batch_size: int = Field(default=0, alias="RERANK_GATE_BATCH_SIZE")
+    # The per-document input limit the upstream itself enforces, and the clamp the cost
+    # policy is held to. llama.cpp's bge-reranker-v2-m3 server answers HTTP 500 for any
+    # single document over 8192 tokens (total request tokens are unlimited there), so the
+    # shipped 7500 leaves 692 tokens of headroom for the fact that our counter is not their
+    # tokenizer. 0 disables the clamp - only correct for an upstream with no per-document
+    # limit, e.g. jina on macbookm1, which is why the flag defaults ON rather than off.
+    rerank_gate_upstream_max_doc_tokens: int = Field(
+        default=7500, alias="RERANK_GATE_UPSTREAM_MAX_DOC_TOKENS")
+    # How the upstream expresses relevance. `none` = a jina-shaped 0..1 score; `sigmoid` =
+    # the upstream returns a raw logit (bge-reranker-v2-m3: about -11 .. +12) and the gate
+    # maps it to (0, 1) so `MIN_RERANK_SCORE` still compares numbers that mean what the
+    # name says. Strictly monotonic, so the ORDER never changes - only the scale. An
+    # unrecognised value fails at startup rather than reranking in the wrong units.
+    rerank_gate_upstream_score_transform: Literal["none", "sigmoid"] = Field(
+        default="none", alias="RERANK_GATE_UPSTREAM_SCORE_TRANSFORM")
+    # When a whole batch is refused with HTTP 500, resend it once WITHOUT its largest
+    # document instead of failing the batch open. The resend is smaller than the request
+    # that was refused, so it cannot add load the first request did not already cost, and
+    # the dropped document is answered with a neutral score in the caller's own order.
+    rerank_gate_shrink_retry_on_500: bool = Field(
+        default=True, alias="RERANK_GATE_SHRINK_RETRY_ON_500")
     # Generous on purpose: latency is not the constraint here, and a timeout that abandons
     # a running ranking is how duplicate work reaches macbookm1. The gate shields its own
     # call so even a caller that gives up cannot cancel it.

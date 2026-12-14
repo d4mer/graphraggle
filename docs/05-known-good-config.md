@@ -170,6 +170,13 @@ RERANK_BY_DEFAULT=True
 RERANK_TIMEOUT=240
 ```
 
+**As of 2026-12-14 production reranks nothing** (`RERANK_BY_DEFAULT=False`,
+`BRIDGE_ENABLE_RERANK=false`), and the measurement case for turning it back on with *this*
+reranker is against it: 81/100 with jina-on-macbookm1 against 87/100 with pool order, at
+6.5–16 s a call. The recommended replacement — bge-reranker-v2-m3 on sigma's GPU, 90/100 at
+1.5–10 s — including its model id, host and port, is
+[`ops/rerank-gpu-runbook.md`](./ops/rerank-gpu-runbook.md).
+
 ## Validated LightRAG Image
 
 ```yaml
@@ -441,11 +448,13 @@ Gateway defaults that are **in force without being written in `.env`**:
    `docs/decisions/gl10-company-from-question-map.md`; nothing in this packet assumes an answer.
 
 ## Rerank cost gate (the bounded path to the reranker) — **code defaults as shipped**, read
-from the `Field(default=...)` in `app/config.py` (verified 2026-12-14). The whole feature
-ships dark: `RERANK_GATE_ENABLED=false` means the endpoint answers 404 and no cache file is
-created, so an unconfigured host reranks exactly as it did before. `tests/test_docs_defaults_match_config.py`
-fails if this block and the code drift apart. Full reasoning for each number, and the
-measurement that would change it: `ops/rerank-cost-runbook.md`.
+from the `Field(default=...)` in `app/config.py` (verified 2026-12-14, including the bge
+upstream settings added the same day). The whole feature ships dark: `RERANK_GATE_ENABLED=false`
+means the endpoint answers 404 and no cache file is created, so an unconfigured host reranks
+exactly as it did before. `tests/test_docs_defaults_match_config.py` fails if this block and
+the code drift apart - in either direction. Full reasoning for each number, and the
+measurement behind it: `ops/rerank-gpu-runbook.md` (the profile production should use) and
+`ops/rerank-cost-runbook.md` (the macbookm1 cost story that made the gate necessary).
 
 ```bash
 RERANK_GATE_ENABLED=false              # dark: endpoint 404s, no cache file, no behaviour change
@@ -457,6 +466,9 @@ RERANK_GATE_CANDIDATE_CAP=32           # ceiling on candidates, taken in the cal
 RERANK_GATE_MAX_TOKENS_PER_DOC=768     # per-document truncation, longest prefix that fits
 RERANK_GATE_TOTAL_TOKEN_BUDGET=20000   # the number that actually binds: worst case per question
 RERANK_GATE_BATCH_SIZE=0               # 0 = one request, today's shape; batching needs a measurement first
+RERANK_GATE_UPSTREAM_MAX_DOC_TOKENS=7500 # the upstream's own per-document input limit; it clamps the policy above
+RERANK_GATE_UPSTREAM_SCORE_TRANSFORM=none # `sigmoid` when the upstream returns a raw logit (bge on llama.cpp)
+RERANK_GATE_SHRINK_RETRY_ON_500=true   # one smaller resend when a batch is refused; false = fail the batch open
 RERANK_GATE_UPSTREAM_TIMEOUT=900       # generous on purpose; must be SMALLER than LightRAG's RERANK_TIMEOUT
 RERANK_GATE_RETRY_PAUSE_SECONDS=15     # one pause-and-retry, on HTTP 409 only
 RERANK_GATE_CONCURRENCY=1              # two questions never overlap on macbookm1
@@ -466,21 +478,30 @@ RERANK_CACHE_MAX_ROWS=20000            # enforced on every write (0 = cache off)
 RERANK_CACHE_TTL_DAYS=30               # unused rows expire; a row still being asked for is kept
 ```
 
-**To turn it on** — production values, **not** defaults, and they span two containers; the
-operator procedure (including the `RERANK_TIMEOUT` pairing and the `MIN_RERANK_SCORE=0.0`
-requirement) is `ops/rerank-cost-runbook.md` §4:
+**To turn it on** — production values, **not** defaults, and they span two containers. The
+profile below is the one the 2026-12-14 measurements recommend: bge-reranker-v2-m3 on
+sigma's RTX 2060 SUPER, which beat both jina-on-macbookm1 and no-rerank on the 100-probe
+replay (90 vs 81 vs 87 evidence-in-context). Server unit, deploy checklist, the
+`MIN_RERANK_SCORE` rule and rollback: `ops/rerank-gpu-runbook.md`.
 
 ```bash
 # gateway-api
 RERANK_GATE_ENABLED=true
 RERANK_GATE_TOKEN=<openssl rand -hex 32>
-RERANK_GATE_UPSTREAM_HOST=http://192.168.1.190:1234/v1
-RERANK_GATE_MODEL=jina-reranker-v3-mlx
+RERANK_GATE_UPSTREAM_HOST=http://192.168.1.195:8083/v1/rerank
+RERANK_GATE_UPSTREAM_API_KEY=<the server's --api-key-file value>
+RERANK_GATE_MODEL=bge-reranker-v2-m3-Q8_0
+RERANK_GATE_UPSTREAM_SCORE_TRANSFORM=sigmoid  # llama.cpp answers with a raw logit, not 0..1
+RERANK_GATE_MAX_TOKENS_PER_DOC=7500           # the best-scoring arm sent whole documents; the clamp is the bound
+RERANK_GATE_TOTAL_TOKEN_BUDGET=0              # off: cap x clamp is the ceiling, and the GPU spends ~4 s on it
+RERANK_GATE_UPSTREAM_TIMEOUT=120              # sigma is fast; keep it below LightRAG's RERANK_TIMEOUT
 # lightrag-server — the same token, because this is the header LightRAG sends to the gate
 RERANK_BINDING_HOST=http://gateway-api:8000/internal/rerank
 RERANK_BINDING_API_KEY=<the same value as RERANK_GATE_TOKEN>
+RERANK_MODEL=bge-reranker-v2-m3-Q8_0
 RERANK_BY_DEFAULT=true
-RERANK_TIMEOUT=960
+RERANK_TIMEOUT=180                             # always the LARGER of the two timeouts
+MIN_RERANK_SCORE=0.0                           # not optional; the runbook says why
 ```
 
 ## oMLX Behaviour Notes (measured 2026-10-09)
