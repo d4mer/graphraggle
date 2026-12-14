@@ -1,6 +1,17 @@
 # Handoff - lead
 
-Last updated: 2026-11-28 (addendum on top of the 2026-10-31 body below, which is stale where it conflicts).
+Last updated: 2026-12-14 (addendum on top of the 2026-10-31 body below, which is stale where it conflicts).
+
+## Delta 2026-12-14 (verified: Thinkpad scratch/rerank-gpu/REPORT.md APPLIED, docker exec env, oMLX log, queue)
+- Operator: rerank on every request unusable (jina-v3 on macbookm1: 160-250K tokens, 395-762 s/question, 409 "busy"). Rerank turned OFF in prod, then replaced.
+- Master head 220e2a0+. Merged: bounded rerank gate 0f242bc, gate-bge 3778f71 (tag rerank-gpu-1, pushed unrequested; offer to delete), docs fix 682aac5. Suite 1897/2/330.
+- Gate: POST /internal/rerank (cap 32, 7500 tok/doc, single-flight, sqlite cache, fail-open, sigmoid for logits). bge-reranker-v2-m3 Q8 on sigma RTX 2060 SUPER via systemd user unit rag-rerank-bge, port 8083 (CUDA_VISIBLE_DEVICES UUID + --device CUDA0; UUID in --device is rejected).
+- Offline parity (stack2, 100 probes): no rerank 87, jina bounded 81, bge-768 88, bge-full 90 (differences vs baseline 1-3 probes, not significant).
+- PROD DEPLOYED 16:52Z: gateway-api/ingest-worker = local/rag-gateway:rerank-gpu-1, RERANK_BY_DEFAULT/BRIDGE_ENABLE_RERANK true, RERANK_ENABLED false, label bge-reranker-v2-m3-Q8_0, timeouts 120/180. Fail-open proven (sigma stopped: still answered). Rerank hop ~24 s of 66-76 s bridge question; macbookm1 rerank unused. Store 47/0.
+- Open hazard: host compose builds gateway from the Thinkpad working tree (no rerank_gate.py): never `--build` there. Worker row queued to pin images in the repo compose.
+- Embeddings: oMLX serializes, embedding blocks the LLM. Parity (scratch/embed-parity/REPORT.md): bge-m3 Q8 GGUF on sigma, cosine mean 0.9991, hits 85 / 87 / 86 (today / all-sigma / sigma query only), no re-embed needed. Deploy brief ops-deploy-embed-sigma.md (220e2a0): operator GO given; starts after the prod rerank replay reports (row 182111, brief ops-prod-rerank-replay.md: rerank ON vs OFF on prod store, accept if ON >= OFF-1). Embeddings then have NO fail-open.
+- Ops seat ops-runner@graphraggle (pi on sigma, rules + operator GO only; agents/ops/). Hermes still DOWN (Thinkpad OpenRig daemon bound to 127.0.0.1); Hermes restart is operator's call.
+- Still open: structure chunker has no size budget; install_rag_stack.sh installs qwen3.6; stack2 not restored to pre-run state.
 
 ## Delta since 2026-10-31 (verified 2026-11-28 from git log + Hermes report)
 - Prod = structure-cutover-12 (processed folder: finished files leave source_docs/, row keeps logical path). Store 44 processed / 0 failed in LightRAG;
