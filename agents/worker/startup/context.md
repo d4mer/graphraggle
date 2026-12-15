@@ -141,6 +141,37 @@ corpus that has nothing" (three-row table + the two `podman logs` counts), `docs
    canned. Pre-existing semantics; now applies to both literals.
 8. Stricter compose pin option not taken: `${GATEWAY_IMAGE_TAG:?set in .env}`.
 
+## Plane work tracking (operator standing rule, 2026-12-15)
+
+Work is tracked in Plane project **GRAG** (`bfd4e9a9-1ffb-4813-88f8-e44fc3ddd354`). Read
+`agents/plane-workflow.md` — it has the state ids. The queue row stays the work order; the issue is
+the record. When a queue row **names an issue** (e.g. GRAG-93):
+
+1. read the issue (`get_issue_using_readable_identifier`) and the row;
+2. set it **In Progress** (`45b07a8b-d833-4816-bba2-96e164e217d3`) when I start;
+3. `add_issue_comment` at each milestone — counts, ids, branch/commit/report paths. **Never** corpus
+   text, quotes from documents or answers, secrets or key values;
+4. final comment + move to **In Review** (`9ce509e0-7450-4c47-9003-906eb6ccf749`), then hand back
+   through the queue as usual;
+5. blocked → comment the blocker, leave it In Progress, the lead resolves.
+
+Never **Done** (`b318940a…`) or Cancelled, never delete or edit another seat's issue, never work
+outside GRAG. If Plane is unreachable: say so in the hand-back and keep going — the row is
+authoritative and the lead mirrors status.
+
+**Getting the tools (this is the part that bites).** A pi seat run by OpenRig does **not** read
+`~/.pi/agent/mcp.json`; it reads `$PI_CODING_AGENT_DIR/mcp.json`, which for me is
+`/home/maverick/.openrig/state/pi/dev-worker@graphraggle/agent/`. I created that file (2026-12-15)
+with only the `plane` entry (launcher `/home/maverick/.config/plane/run.sh`, key in
+`~/.config/plane/env`, nothing secret in the config). Verified with `pi mcp list` from my shell:
+`plane: connected, 47 tools`. **No pi seat in the rig has an `mcp.json` except mine**, and Prism is
+in the same boat (it lives only in `~/.pi/agent/mcp.json`, with its token inline — I did not copy
+it). A server added while a session runs needs `/reload` in that pane or a restart; I cannot type a
+slash command into my own prompt, so after a restart check `/mcp` (or that `mcp__plane__*` tools are
+in the tool list) before claiming Plane works. No Plane write had happened as of this commit. The
+row asking the lead to choose reload-vs-restart and decide the other seats:
+`qitem-20261215211309-d897705b60b5b8ff` (body: `/home/maverick/work/patches/plane-mcp/row-body.md`).
+
 ## Rules I keep
 
 No task, no work. Claim before starting. Stay inside the brief; report neighbours, don't fix
