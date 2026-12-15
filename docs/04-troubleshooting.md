@@ -297,6 +297,56 @@ curl -s -X POST localhost:8020/query -H "Authorization: Bearer $RAG_API_KEY" \
 `keyword_failure_reasons` in the query log names why the gateway's own keyword answer was
 rejected. Full background and the LLM switch: `docs/ops/llm-profiles-runbook.md`.
 
+### Telling an outage from a corpus that has nothing
+
+Before 2026-12-15 these two looked identical, in the UI and in the log. On 2026-12-15 between
+04:33 and 05:42 CET the answer LLM was returning HTTP 409 ("unavailable after a previous load
+failure"), so the gateway's keyword step exhausted all three attempts with empty keyword lists,
+retrieval had nothing to work with, and LightRAG answered **every** question with
+`No relevant context found for the query.` at HTTP 200 and `reference_count=0`. That reads as
+"the corpus has nothing relevant" and it is not. Only two lines in the whole log said why.
+
+Now the user is told, and the log says which half broke:
+
+| What the user sees | When |
+| --- | --- |
+| `The answer service is unavailable right now, so this question was not answered. Please try again in a few minutes.` | The answer/retrieval call raised (4xx/5xx, connection failure), or it returned 200 with no answer text at all after `BRIDGE_EMPTY_RETRIES`, or the keyword step exhausted every attempt on `http_error`/`timeout` and retrieval then found nothing. |
+| `I couldn't retrieve context for that question (the keyword step failed). Please try rephrasing or ask again.` | Unchanged: the keyword step fell back for a **quality** reason (`no_json_found`, `thought_dump`, `missing_keys`) and retrieval found nothing. A model answering badly is not an outage and is not reported as one. |
+| `No relevant context found for the query.` | Unchanged: the keyword step succeeded and the corpus really had nothing for that question. |
+
+The two log fields that make it countable in one line:
+
+- **`llm_unavailable`** — `true` exactly when the user was given the "unavailable" sentence.
+- **`failure_stage`** — `"keyword"` (the gateway's own keyword step exhausted its attempts on
+  an infrastructure reason) or `"answer"` (the retrieval/answer call raised, or came back with
+  no answer text). `null` when nothing of ours failed.
+
+`canned_failure` also became trustworthy: LightRAG has **two** no-context literals
+(`PROMPTS["fail_response"]` and the chat route's `No relevant context found for the query.`)
+and only the first was matched, so the incident's answers logged `canned_failure=false`.
+Both are matched now, which is also why `canned_failure=true` on its own still needs the two
+fields above to say whether anything was wrong.
+
+The bridge line goes to the gateway's stdout, so it is read with the container logs:
+
+```bash
+podman logs rag-gateway-api 2>&1 | grep -c '"llm_unavailable": true'   # how many users were told
+podman logs rag-gateway-api 2>&1 \
+  | grep '"canned_failure": true' | grep -c '"llm_unavailable": false'  # genuinely nothing-in-corpus
+```
+
+The answer model itself is a separate service. Check it directly (a 401 without the key is
+correct; a refusal, a hang, or a 409 on a completion is not), and see
+`docs/ops/llm-profiles-runbook.md` for switching to the fallback profile:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' "$LLM_BINDING_HOST/models"
+```
+
+On the non-default `BRIDGE_BACKEND=gateway_pipeline` the same three sentences apply, but that
+path writes no bridge line of its own: read the gateway door's **query** line instead, whose
+`query_scope.keyword_step` carries `sources`, `attempts` and `failure_reasons`.
+
 ## Document is ingested but `query_ready` is false
 
 Check `readiness_reason`:

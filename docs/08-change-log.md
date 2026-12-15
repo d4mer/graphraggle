@@ -1794,3 +1794,122 @@ new tests here). `docker compose config` was run locally against a scratch copy 
 semantics rather than assert them: base `compose.yml` yields `local/rag-gateway:latest` with **no
 build definition at all**, and `-f compose.yml -f compose.build.yml` with `GATEWAY_IMAGE_TAG`
 exported yields `local/rag-gateway:rerank-gpu-1` plus `pull_policy: never` on both services.
+
+## 2026-12-15 — an unavailable answer LLM is now visible to the person asking
+
+**Found from the production log, fixed in code.** Between 04:33 and 05:42 CET on 2026-12-15 the
+answer LLM answered every call with HTTP 409 (`unavailable after a previous load failure`). The
+gateway's own keyword step exhausted 3/3 attempts (`keyword_hl_count=0`,
+`keyword_failure_reasons=["http_error","http_error","http_error"]`), retrieval therefore had
+nothing, and LightRAG returned `No relevant context found for the query.` at **HTTP 200** with
+`reference_count=0`. OpenWebUI rendered that as a normal assistant message. For roughly 35
+minutes every question in production got a sentence that reads like "the corpus has nothing
+relevant", and the only two lines in the log that said why were ordinary `canned_failure=false`
+bridge lines. Two independent bugs made one outage invisible.
+
+**Bug 1: we matched one literal out of two.** `is_canned_failure` knew
+`PROMPTS["fail_response"]` (`Sorry, I'm not able to provide an answer to that question.[no-context]`)
+but the image has a second no-context string on the chat route
+(`NO_CONTEXT_CHAT_RESPONSE`, `No relevant context found for the query.`, in
+`app/api/routers/query_routes.py` of the v1.5.7 image) and that is the one the outage produced.
+Both are now in `CANNED_FAILURE_RESPONSES` and both are matched, so `canned_failure` is countable
+again. Asserted against the literal string in `tests/test_observability.py`, because a constant
+that quietly drifts is how this happened the first time.
+
+**Bug 2: nothing distinguished "an LLM failed" from "the corpus is quiet".** The bridge now
+substitutes one fixed sentence, `ANSWER_SERVICE_UNAVAILABLE_MESSAGE` ("The answer service is
+unavailable right now, so this question was not answered. Please try again in a few minutes."),
+in three places in `answer_ollama_bridge_direct`:
+
+1. the retrieval/answer call **raised** (any 4xx/5xx from LightRAG's own LLM, connection
+   failure) — it used to `return ""`, i.e. an empty bubble;
+2. it returned 200 with **no answer text** after `BRIDGE_EMPTY_RETRIES` — also `""` before, and
+   still reached when the keywords were fine, so there is no "rephrase" advice to give;
+3. the keywords came back as `fallback` on an **infrastructure** reason and the answer was one of
+   the no-context literals — the incident itself.
+
+The log carries what the sentence cannot say: **`llm_unavailable`** (true exactly when the user
+was told) and **`failure_stage`** (`"keyword"` / `"answer"` / null), both added to the documented
+field list in `emit_bridge_log`. `app/keywords.py` gains `INFRASTRUCTURE_REASONS` =
+{`http_error`, `timeout`} and `is_infrastructure_failure()`. `http_error` is the whole
+service-shaped set — 409/5xx, connection refused, DNS — because `extract_keywords` classifies by
+exception and `raise_for_status()` raises for the status cases.
+
+**What deliberately did not change.** A model that answers *badly* is not down: `no_json_found`,
+`missing_keys`, `thought_dump`, `wrong_types` keep today's honest keyword message, and a fallback
+that a retry recovered from is not an outage either (`source == "fallback"` is required).
+`both_lists_empty` is not in the infrastructure set at all — on a content-free prompt like "say
+hello" it is the normal outcome, and the incident log's noise. A **successful** keyword step plus
+a no-context literal still returns that literal untouched, now with `canned_failure=true`: that
+is the corpus honestly reporting nothing relevant, and it is the case the whole change had to
+leave alone. OpenWebUI **task prompts** (titles, tags) keep returning `""` on failure — putting
+"service unavailable" into a task completion would write it into a chat title.
+
+**Files.** `app/observability.py` (second literal, `CANNED_FAILURE_RESPONSES`, the two new log
+fields), `app/keywords.py` (`INFRASTRUCTURE_REASONS`, `is_infrastructure_failure`), `app/api.py`
+(`ANSWER_SERVICE_UNAVAILABLE_MESSAGE`, `_keyword_infra_failure`, the three substitution sites),
+`docs/04-troubleshooting.md` (a new subsection: what the user sees in each case, and the two
+`podman logs` lines that count an outage versus a quiet corpus). No new settings, so
+`.env`, `compose.yml` and the installer are untouched.
+
+**Four tests that were pinning the silence had to change**, and they are named here because
+"the suite was green" was exactly what hid this for 35 minutes:
+`TestEmptyAnswerRetry.test_still_empty_after_retry_keeps_todays_result` (renamed to
+`..._tells_the_user_the_service_is_unavailable`), `.test_retries_zero_makes_one_call`,
+`.test_exception_is_not_retried`, `.test_retry_that_raises_keeps_last_empty_response`,
+plus `test_observability.test_upstream_exception_logs_error_line_and_still_returns_empty`
+(renamed `..._returns_a_visible_failure`) and
+`test_openai_bridge_door.test_upstream_exception_still_returns_a_valid_completion`. Their
+retry-count and no-exception-line assertions are unchanged; only the `assertEqual(answer, "")`
+at the centre of each became the message. In the empty-answer branch `answer_chars_final` /
+`answer_words_final` now count the answer **the model** produced (0), so
+`answer_empty_after_strip` and `reasoning_only` still fire for a reasoning-only completion —
+previously an honest-failure substitution silently zeroed that diagnostic too.
+
+**The other two paths were checked, not assumed.** `answer_ollama_bridge_pipeline`
+(`BRIDGE_BACKEND=gateway_pipeline`, kept for comparison) had the same silent-`""` problem one
+level up: it read `data.answer` out of the gateway door's envelope and returned `""` when the
+door — after its own naive fallback pass — had produced nothing. It now applies the same rule and
+the same sentence, reading the outage from the door's own `query_scope.keyword_step`
+(`sources` contains `fallback` **and** `failure_reasons` contains an infrastructure reason), and
+forwards a genuine no-context literal unchanged, including on `both_lists_empty`. It writes no
+bridge log line of its own, so the two new fields cannot appear on that backend; the door writes
+the query line, reasons and all. A hard failure of the door (`/query` raising) still propagates as
+a door 500, which OpenWebUI shows as an error — loud, and left alone.
+
+The `/query` gateway door itself was **not** changed, and here is what it does in the same
+situation, because requirement 5 asked: a keyword outage does not make it fail. It returns
+`ok=true` with `data.answer` set to LightRAG's literal, `answer` non-empty so its own naive
+fallback pass is not triggered (`fallback_answer_used=false`), and the failure is visible to a
+machine in `data.query_scope.keyword_step` — `sources: ["fallback"]`, `attempts: 3`,
+`failure_reasons: ["http_error","http_error","http_error"]`, `seeded: true`. Substituting a human
+sentence into that field would be the wrong shape for its callers (the operator's scripts and the
+probe harnesses read `data.answer`). What it did get for free is the log fix: `emit_query_log`
+computes `canned_failure` through the same `is_canned_failure`, so the door's query line now also
+says `canned_failure=true` for the chat-route literal, where it said `false` throughout the
+outage.
+
+`/query/data` (requirement 6): the gateway **does** call it, and it is already handled —
+`app/scoped_pass.py:252`, inside `retrieve_context`, which is only reached by the company-scoped
+pass (`COMPANY_FROM_QUESTION` with `COMPANY_SCOPE_ENFORCEMENT=retrieval`; production runs
+`citations`, so the bridge does not go there today). Any failure of that call — including the
+image's 500 on an empty `QueryDataResponse` — is caught: it records
+`retrieval_errors["/query/data"]` with the status, sets `retrieval_route: "query"` and
+`retrieval_fallback_reason: "query_data_http_500"`, and retrieves through `/query` instead (paying
+for the discarded generation it documents in that module's docstring). On the widening round, which
+must not pay for a generation, it returns empty and says
+`wider_round_no_query_fallback:query_data_http_500`, and the first round's evidence stands. Nothing
+was patched there; the behaviour was checked because requirement 6 asked what it does, and the
+answer is: degrades, and says so.
+
+Separately, and unrelated to this change: `tests/test_ollama_bridge.py::TestStandaloneRewriteBridge::
+test_real_rewrite_skips_without_network` fails when that file runs alone on `master` (a settings
+leak from an earlier class) and passes only in full-suite order.
+
+Suite: `1923 passed, 2 skipped, 2 warnings, 346 subtests passed` (base was 1903 / 2 / 330). The
+new coverage is `TestVisibleLlmFailure` in `tests/test_ollama_bridge.py` — the incident shape,
+both literals, the answer-stage failures, the must-stay-quiet cases, and the message arriving
+intact through `/api/chat` (JSON + NDJSON) and `/v1/chat/completions` (JSON + SSE) — four new
+cases in `TestGatewayPipelineBridge` for the door-backed bridge, plus
+`TestInfrastructureFailureClassification` in `tests/test_keywords.py`, which drives a real
+`httpx.HTTPStatusError(409)` through `extract_keywords` rather than asserting the enum by hand.
