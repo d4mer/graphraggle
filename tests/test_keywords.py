@@ -9,10 +9,13 @@ from app.keywords import (
     REASON_ARRAY_NON_DICT,
     REASON_BOTH_EMPTY,
     REASON_EMPTY_TEXT,
+    REASON_HTTP_ERROR,
     REASON_MISSING_KEYS,
     REASON_NO_JSON,
     REASON_THOUGHT_DUMP,
+    REASON_TIMEOUT,
     REASON_TOOL_CALL,
+    REASON_UNEXPECTED,
     REASON_WRONG_TYPES,
     UPSTREAM_MAX_KEYWORD_CHARS,
     UPSTREAM_MAX_KEYWORD_ITEMS,
@@ -22,6 +25,7 @@ from app.keywords import (
     clamp_for_upstream,
     extract_keywords,
     fallback_keywords,
+    is_infrastructure_failure,
     mode_uses_keyword_extraction,
     parse_keyword_payload,
     prepare_keywords,
@@ -414,6 +418,67 @@ class TestFallbackExtractor(SettingsMixin):
         hl, ll = fallback_keywords("")
         self.assertEqual(hl, [])
         self.assertEqual(ll, [])
+
+
+class TestInfrastructureFailureClassification(SettingsMixin):
+    """Which keyword failure reasons mean "a service did not answer".
+
+    This split is what the user-visible "the answer service is unavailable" claim keys on, so
+    both directions matter: a 409 storm must qualify, and a model that merely answered badly
+    — or a content-free prompt like "say hello", where `both_lists_empty` is normal — must not.
+    """
+
+    def test_outage_reasons_are_infrastructure(self):
+        self.assertTrue(is_infrastructure_failure([REASON_HTTP_ERROR]))
+        self.assertTrue(is_infrastructure_failure([REASON_TIMEOUT]))
+        self.assertTrue(is_infrastructure_failure([REASON_NO_JSON, REASON_HTTP_ERROR]))
+
+    def test_quality_and_content_free_reasons_are_not(self):
+        self.assertFalse(is_infrastructure_failure([]))
+        self.assertFalse(is_infrastructure_failure(None))
+        for reason in (REASON_BOTH_EMPTY, REASON_EMPTY_TEXT, REASON_NO_JSON,
+                       REASON_MISSING_KEYS, REASON_WRONG_TYPES, REASON_THOUGHT_DUMP,
+                       REASON_ARRAY_MULTI, REASON_ARRAY_NON_DICT, REASON_TOOL_CALL,
+                       REASON_UNEXPECTED):
+            with self.subTest(reason=reason):
+                self.assertFalse(is_infrastructure_failure([reason]))
+
+    def test_a_409_from_the_keyword_llm_is_classified_as_an_outage(self):
+        # The 2026-12-15 incident, in fixtures: oMLX answered every keyword call with
+        # 409 "unavailable after a previous load failure". LightRAG's LLM call raises for a
+        # 4xx status and `extract_keywords` classifies the raise as http_error (app/keywords.py),
+        # which is why the visible-failure rule keys on http_error rather than a new reason.
+        import httpx
+
+        req = httpx.Request("POST", "http://127.0.0.1:8080/v1/chat/completions")
+        resp = httpx.Response(409, request=req)
+        err = httpx.HTTPStatusError("409 Client Error: Conflict", request=req, response=resp)
+
+        s = _settings()
+        s.bridge_keyword_retries = 2
+
+        async def post(body, timeout):
+            raise err
+
+        r = _run_async(extract_keywords("What is the demurrage rate?", post=post))
+        self.assertEqual(r.source, "fallback")
+        self.assertEqual(r.failure_reasons, [REASON_HTTP_ERROR] * 3)
+        self.assertTrue(is_infrastructure_failure(r.failure_reasons))
+
+    def test_both_lists_empty_on_a_content_free_prompt_is_not_an_outage(self):
+        s = _settings()
+        s.bridge_keyword_retries = 1
+        r = _run_async(extract_keywords(
+            "say hello", post=self._both_empty()))
+        self.assertEqual(r.source, "fallback")
+        self.assertIn(REASON_BOTH_EMPTY, r.failure_reasons)
+        self.assertFalse(is_infrastructure_failure(r.failure_reasons))
+        self.assertTrue(r.hl or r.ll)  # the query itself was seeded, as today
+
+    def _both_empty(self):
+        async def post(body, timeout):
+            return _chat('{"high_level_keywords": [], "low_level_keywords": []}')
+        return post
 
 
 if __name__ == "__main__":

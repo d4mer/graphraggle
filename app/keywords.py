@@ -107,6 +107,30 @@ REASON_TIMEOUT = "timeout"
 REASON_HTTP_ERROR = "http_error"
 REASON_UNEXPECTED = "unexpected_error"
 
+# Which reasons mean "a service did not answer" rather than "the model answered badly".
+# This split is what lets the bridge tell a user the answer service is unavailable without
+# telling them that on an ordinary bad completion: `no_json_found`, `missing_keys`,
+# `thought_dump` and the rest are model-quality failures, and `both_lists_empty` on a
+# content-free prompt like "say hello" is NORMAL (it must stay silent).
+#
+# `http_error` covers anything the poster raised on that request that was not a timeout —
+# HTTP 409/5xx (the 2026-12-15 incident was three 409s), connection refused, DNS, TLS —
+# because `extract_keywords` classifies the exception and `_http_post_chat` calls
+# `raise_for_status()`, so a 4xx/5xx arrives here as an exception rather than a body. A 200
+# whose body shape is wrong also lands here; treating "the model endpoint is not answering
+# usefully" as an outage is deliberate, and `keyword_source` plus the reason list keep the two
+# distinguishable in the log.
+INFRASTRUCTURE_REASONS = frozenset({REASON_HTTP_ERROR, REASON_TIMEOUT})
+
+
+def is_infrastructure_failure(reasons) -> bool:
+    """True when at least one recorded reason is an outage-shaped one.
+
+    Enum strings only; never payload or query text.
+    """
+    return any(reason in INFRASTRUCTURE_REASONS for reason in (reasons or ()))
+
+
 # thought-dump guard (issue-08 defaults)
 MAX_KEYWORD_CHARS = 80
 MAX_KEYWORD_WORDS = 8

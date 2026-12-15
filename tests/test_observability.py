@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 import app.api as api
 from app.observability import (
     CANNED_FAILURE_RESPONSE,
+    NO_CONTEXT_CHAT_RESPONSE,
     is_canned_failure,
     new_request_id,
     prompt_sha256,
@@ -133,6 +134,17 @@ class CannedFailureDetectionTests(unittest.TestCase):
             "Sorry, I'm not able to provide an answer to that question.[no-context]",
         )
 
+    def test_chat_route_no_context_literal_matches_the_image_and_is_detected(self):
+        # The literal the 2026-12-15 incident actually returned, at HTTP 200: LightRAG's
+        # chat-route no-context early return (app/api/routers/query_routes.py in the image)
+        # is a DIFFERENT string from PROMPTS["fail_response"] above. Only one of the two was
+        # recognised here, so an unavailable answer LLM passed as `canned_failure=false`.
+        self.assertEqual(NO_CONTEXT_CHAT_RESPONSE, "No relevant context found for the query.")
+        self.assertTrue(is_canned_failure(NO_CONTEXT_CHAT_RESPONSE))
+        self.assertTrue(is_canned_failure("  " + NO_CONTEXT_CHAT_RESPONSE + " "))
+        self.assertTrue(is_canned_failure("prefix " + NO_CONTEXT_CHAT_RESPONSE + " suffix"))
+        self.assertFalse(is_canned_failure("The demurrage rate is USD 2,500/day."))
+
 
 class PromptHashTests(unittest.TestCase):
     def test_hash_is_short_and_stable(self):
@@ -217,20 +229,28 @@ class BridgeLoggingTests(SettingsBackupMixin):
         line = cap.lines()[0]
         self.assertTrue(line["canned_failure"])
 
-    def test_upstream_exception_logs_error_line_and_still_returns_empty(self):
+    def test_upstream_exception_logs_error_line_and_returns_a_visible_failure(self):
+        # 2026-12-15: this used to return "" — a blank bubble for a failed answer call. The
+        # error line is unchanged; the user now also gets a sentence and the line says why.
+        import app.api as api
         proxy = AsyncMock(side_effect=RuntimeError("upstream down"))
         with patch.object(api, "client") as client, _LogCapture() as cap:
             client.proxy = proxy
             answer = _run_async(api.answer_ollama_bridge_direct(self._chat_payload("q")))
-        self.assertEqual(answer, "")
+        self.assertEqual(answer, api.ANSWER_SERVICE_UNAVAILABLE_MESSAGE)
         lines = cap.lines()
         self.assertEqual(len(lines), 1)
         self.assertEqual(lines[0]["status"], "exception")
         self.assertEqual(lines[0]["exception_class"], "RuntimeError")
+        self.assertTrue(lines[0]["llm_unavailable"])
+        self.assertEqual(lines[0]["failure_stage"], "answer")
 
     def test_answer_empty_after_strip_and_reasoning_only_fields(self):
         # G3 category 4: the whole completion is one reasoning region, so the
-        # stripped answer is empty. Both new fields must be true.
+        # stripped answer is empty. Both new fields must be true — and since
+        # 2026-12-15 the user is told the service is unavailable rather than
+        # seeing nothing, without losing the strip diagnostic.
+        import app.api as api
         self.settings.bridge_strip_reasoning = True
         open_t = "<" + "think" + ">"
         close_t = "<" + "/think" + ">"
@@ -239,12 +259,14 @@ class BridgeLoggingTests(SettingsBackupMixin):
         with patch.object(api, "client") as client, _LogCapture() as cap:
             client.proxy = proxy
             answer = _run_async(api.answer_ollama_bridge_direct(self._chat_payload("q")))
-        self.assertEqual(answer, "")
+        self.assertEqual(answer, api.ANSWER_SERVICE_UNAVAILABLE_MESSAGE)
         line = cap.lines()[0]
         self.assertGreater(line["answer_chars_raw"], 0)
-        self.assertEqual(line["answer_chars_final"], 0)
+        self.assertEqual(line["answer_chars_final"], 0)  # the model's answer, not our sentence
         self.assertTrue(line["answer_empty_after_strip"])
         self.assertTrue(line["reasoning_only"])
+        self.assertTrue(line["llm_unavailable"])
+        self.assertEqual(line["failure_stage"], "answer")
 
     def test_normal_answer_has_empty_after_strip_false(self):
         self.settings.bridge_strip_reasoning = True

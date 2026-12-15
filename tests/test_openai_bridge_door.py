@@ -375,6 +375,8 @@ class TestDoorStreaming(DoorSettingsMixin):
         self.assertEqual(len({a["url_citation"]["url"] for a in annotations}), 12)
 
     def test_upstream_exception_still_returns_a_valid_completion(self):
+        # Framing stays a valid completion when the answer call fails; since 2026-12-15 the
+        # delta carries the user-visible failure sentence instead of an empty string.
         self.settings.bridge_citations_enabled = True
         self.settings.bridge_citation_base_url = "raggle-doc://raggle"
         proxy = AsyncMock(side_effect=RuntimeError("upstream down"))
@@ -383,7 +385,8 @@ class TestDoorStreaming(DoorSettingsMixin):
             response = self._post_door(self._request(("user", "What is eCommit?")))
         self.assertEqual(response.status_code, 200)
         events = _door_json(response.text)
-        self.assertEqual(events[0]["choices"][0]["delta"]["content"], "")
+        self.assertEqual(events[0]["choices"][0]["delta"]["content"],
+                         api.ANSWER_SERVICE_UNAVAILABLE_MESSAGE)
         self.assertEqual(events[-1], "[DONE]")
 
     def test_answer_is_byte_identical_to_the_ollama_door(self):

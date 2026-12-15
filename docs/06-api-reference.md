@@ -259,6 +259,15 @@ A non-streaming response keeps the block and attaches the annotations to
 `choices[0].message.annotations`, because Open WebUI 0.12.0 reads annotations
 only on a streaming completion. See `docs/07-openwebui-guide.md`.
 
+**When the answer model fails, the completion is still a completion.** Since 2026-12-15 both
+doors return HTTP 200 with a real assistant message —
+`The answer service is unavailable right now, so this question was not answered. Please try
+again in a few minutes.` — when the retrieval/answer call raised or came back with no answer
+text. They do not return an empty completion, and they do not return LightRAG's
+`No relevant context found for the query.` in that case: that literal now only survives when
+the corpus genuinely had nothing. `docs/04-troubleshooting.md` names the two log fields
+(`llm_unavailable`, `failure_stage`) that say which half failed.
+
 ## Example Smoke-Test Query
 
 ```bash
