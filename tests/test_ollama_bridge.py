@@ -433,6 +433,58 @@ class TestGatewayPipelineBridge(SettingsBackupMixin):
         self.assertIn("**Sources**", answer)
         self.assertIn("1. a.pdf", answer)
 
+    def _envelope(self, answer, *, sources=(), reasons=()):
+        from app.models import Envelope
+
+        return Envelope(
+            ok=True,
+            data={
+                "answer": answer,
+                "citations": [],
+                "query_scope": {"keyword_step": {"sources": list(sources),
+                                                 "failure_reasons": list(reasons)}},
+            },
+            meta={},
+            error=None,
+        )
+
+    def _pipeline(self, envelope):
+        import app.api as api
+
+        self.settings.bridge_backend = "gateway_pipeline"
+        with patch.object(api, "query", new=AsyncMock(return_value=envelope)):
+            return _run_async(api.answer_ollama_bridge_prompt(
+                {"messages": [{"role": "user", "content": "what is the demurrage rate?"}]}))
+
+    def test_pipeline_backend_forwards_a_genuine_no_context_literal(self):
+        from app.observability import NO_CONTEXT_CHAT_RESPONSE
+
+        envelope = self._envelope(NO_CONTEXT_CHAT_RESPONSE, sources=["llm"])
+        self.assertEqual(self._pipeline(envelope).strip(), NO_CONTEXT_CHAT_RESPONSE)
+
+    def test_pipeline_backend_says_unavailable_when_the_door_reports_a_keyword_outage(self):
+        # The 2026-12-15 incident arriving through the gateway door instead of directly.
+        import app.api as api
+        from app.observability import NO_CONTEXT_CHAT_RESPONSE
+
+        envelope = self._envelope(NO_CONTEXT_CHAT_RESPONSE, sources=["fallback"],
+                                  reasons=["http_error"] * 3)
+        self.assertEqual(self._pipeline(envelope), api.ANSWER_SERVICE_UNAVAILABLE_MESSAGE)
+
+    def test_pipeline_backend_says_unavailable_on_an_empty_answer(self):
+        # Was `return ""`: the door's own naive fallback pass had produced nothing either.
+        import app.api as api
+
+        self.assertEqual(self._pipeline(self._envelope("", sources=["llm"])),
+                         api.ANSWER_SERVICE_UNAVAILABLE_MESSAGE)
+
+    def test_pipeline_backend_does_not_claim_an_outage_for_both_lists_empty(self):
+        from app.observability import NO_CONTEXT_CHAT_RESPONSE
+
+        envelope = self._envelope(NO_CONTEXT_CHAT_RESPONSE, sources=["fallback"],
+                                  reasons=["both_lists_empty"] * 3)
+        self.assertEqual(self._pipeline(envelope).strip(), NO_CONTEXT_CHAT_RESPONSE)
+
 
 class TestAliasCollisions(unittest.TestCase):
     LIGHTRAG_NAMES = {
@@ -809,11 +861,18 @@ class TestEmptyAnswerRetry(SettingsBackupMixin):
         self.assertEqual(first, second)  # same body, same headers, same path
         self.assertEqual(line["empty_retries_used"], 1)
 
-    def test_still_empty_after_retry_keeps_todays_result(self):
+    def test_still_empty_after_retry_tells_the_user_the_service_is_unavailable(self):
+        # 2026-12-15: this used to be `self.assertEqual(answer, "")` — an empty bubble in
+        # OpenWebUI for an answer model that returned 200 with no answer text. Keywords were
+        # fine, so there is nothing to rephrase: the honest sentence is the outage one.
+        import app.api as api
         answer, proxy, line = self._run([_Resp(self.EMPTY), _Resp(self.EMPTY)])
-        self.assertEqual(answer, "")
+        self.assertEqual(answer, api.ANSWER_SERVICE_UNAVAILABLE_MESSAGE)
         self.assertEqual(proxy.await_count, 2)
         self.assertEqual(line["empty_retries_used"], 1)
+        self.assertTrue(line["llm_unavailable"])
+        self.assertEqual(line["failure_stage"], "answer")
+        self.assertFalse(line["honest_failure"])
 
     def test_still_empty_with_keyword_fallback_keeps_honest_message(self):
         from app.keywords import KeywordResult
@@ -824,12 +883,17 @@ class TestEmptyAnswerRetry(SettingsBackupMixin):
         self.assertEqual(proxy.await_count, 2)
         self.assertTrue(line["honest_failure"])
         self.assertEqual(line["empty_retries_used"], 1)
+        # A model that answered badly is not an outage, and must not be reported as one.
+        self.assertFalse(line["llm_unavailable"])
+        self.assertIsNone(line["failure_stage"])
 
     def test_retries_zero_makes_one_call(self):
+        import app.api as api
         answer, proxy, line = self._run([_Resp(self.EMPTY)], empty_retries=0)
-        self.assertEqual(answer, "")
+        self.assertEqual(answer, api.ANSWER_SERVICE_UNAVAILABLE_MESSAGE)
         self.assertEqual(proxy.await_count, 1)
         self.assertEqual(line["empty_retries_used"], 0)
+        self.assertEqual(line["failure_stage"], "answer")
 
     def test_non_empty_first_answer_is_not_retried(self):
         answer, proxy, line = self._run([_Resp(self.ANSWER)])
@@ -838,11 +902,14 @@ class TestEmptyAnswerRetry(SettingsBackupMixin):
         self.assertEqual(line["empty_retries_used"], 0)
 
     def test_exception_is_not_retried(self):
+        import app.api as api
         answer, proxy, line = self._run([RuntimeError("proxy boom")])
-        self.assertEqual(answer, "")
+        self.assertEqual(answer, api.ANSWER_SERVICE_UNAVAILABLE_MESSAGE)
         self.assertEqual(proxy.await_count, 1)
         self.assertEqual(type(line.get("exception")).__name__, "RuntimeError")
         self.assertEqual(line["empty_retries_used"], 0)
+        self.assertTrue(line["llm_unavailable"])
+        self.assertEqual(line["failure_stage"], "answer")
 
     def test_canned_answer_is_not_retried(self):
         answer, proxy, line = self._run([_Resp(self.CANNED)])
@@ -851,11 +918,13 @@ class TestEmptyAnswerRetry(SettingsBackupMixin):
         self.assertEqual(line["empty_retries_used"], 0)
 
     def test_retry_that_raises_keeps_last_empty_response(self):
+        import app.api as api
         answer, proxy, line = self._run([_Resp(self.EMPTY), RuntimeError("boom")])
-        self.assertEqual(answer, "")
+        self.assertEqual(answer, api.ANSWER_SERVICE_UNAVAILABLE_MESSAGE)
         self.assertEqual(proxy.await_count, 2)
         self.assertEqual(line["empty_retries_used"], 1)
         self.assertNotIn("exception", line)
+        self.assertEqual(line["failure_stage"], "answer")
 
     def test_two_retries_when_configured(self):
         answer, proxy, line = self._run(
@@ -1019,6 +1088,259 @@ class TestTaskPromptCap(SettingsBackupMixin):
         self.assertFalse(line["task_prompt"])
         self.assertNotIn("forwarded_chars", line)
         self.assertEqual(line["prompt_chars"], len("What is the eCommit manual trigger?"))
+
+
+class TestVisibleLlmFailure(SettingsBackupMixin):
+    """2026-12-15: an unavailable answer LLM must be visible to the user.
+
+    Between 04:33 and 05:42 CET the production answer LLM returned HTTP 409 ("unavailable
+    after a previous load failure"), so the gateway's own keyword step exhausted 3/3 attempts
+    (keyword_hl_count=0), retrieval had nothing, and LightRAG answered every question with
+    `No relevant context found for the query.` at HTTP 200 and reference_count=0. Only two
+    log lines said why. Neither the user nor the log could tell an outage from a corpus with
+    nothing relevant, and neither literal was recognised by `is_canned_failure`.
+
+    The rule these tests pin: say "service unavailable" when an LLM call failed, say nothing
+    new when the corpus genuinely had nothing, and let `llm_unavailable` / `failure_stage`
+    carry the difference in the log.
+    """
+
+    def setUp(self):
+        super().setUp()
+        from app.observability import CANNED_FAILURE_RESPONSE, NO_CONTEXT_CHAT_RESPONSE
+
+        self.old_literal = CANNED_FAILURE_RESPONSE
+        self.chat_literal = NO_CONTEXT_CHAT_RESPONSE
+
+    def _payload(self, content="What is the demurrage rate for bulk grain?"):
+        return {"model": "lightrag:latest",
+                "messages": [{"role": "user", "content": content}]}
+
+    def _run(self, *, kw, answer_body, supply=True, sources=True):
+        import app.api as api
+
+        self.settings.bridge_keyword_supply = supply
+        self.settings.bridge_sources_enabled = sources
+        self.settings.bridge_rewrite_enabled = False
+        self.settings.bridge_empty_retries = 0
+        if isinstance(answer_body, bytes):
+            responses: list = [_Resp(answer_body)]
+        elif isinstance(answer_body, (_Resp, Exception)):
+            responses = [answer_body]
+        else:
+            responses = list(answer_body)
+        proxy = AsyncMock(side_effect=responses)
+        captured: list[dict] = []
+        with patch.object(api, "client") as client, \
+             patch.object(api, "extract_keywords", AsyncMock(return_value=kw)), \
+             patch.object(api, "emit_bridge_log") as emit:
+            client.proxy = proxy
+            emit.side_effect = lambda fields, **kwarg: captured.append(kwarg)
+            answer = _run_async(api.answer_ollama_bridge_direct(self._payload()))
+        return answer, proxy, captured[-1]
+
+    def _outage_kw(self):
+        """Exactly the incident: three attempts, three 409s, nothing extracted."""
+        from app.keywords import KeywordResult
+
+        return KeywordResult([], ["demurrage rate bulk grain"], "fallback", 3,
+                             ["http_error", "http_error", "http_error"], seeded=True)
+
+    def _good_kw(self):
+        from app.keywords import KeywordResult
+
+        return KeywordResult(["demurrage rate"], ["demurrage", "bulk grain"], "llm", 1, [])
+
+    # ── the incident ────────────────────────────────────────────────────
+    def test_outage_keywords_plus_no_context_literal_say_the_service_is_unavailable(self):
+        import app.api as api
+
+        answer, _, line = self._run(kw=self._outage_kw(),
+                                    answer_body=_stream_body([{"response": self.chat_literal}]))
+        self.assertEqual(answer, api.ANSWER_SERVICE_UNAVAILABLE_MESSAGE)
+        self.assertNotIn("No relevant context", answer)
+        self.assertTrue(line["llm_unavailable"])
+        self.assertEqual(line["failure_stage"], "keyword")
+        self.assertFalse(line["canned_failure"])
+        self.assertFalse(line["honest_failure"])
+        self.assertEqual(line["keyword_source"], "fallback")
+        self.assertEqual(line["keyword_failure_reasons"], ["http_error"] * 3)
+
+    def test_the_same_shape_on_the_old_literal(self):
+        import app.api as api
+
+        answer, _, line = self._run(kw=self._outage_kw(),
+                                    answer_body=_stream_body([{"response": self.old_literal}]))
+        self.assertEqual(answer, api.ANSWER_SERVICE_UNAVAILABLE_MESSAGE)
+        self.assertEqual(line["failure_stage"], "keyword")
+
+    def test_message_names_the_outage_and_carries_no_internals(self):
+        import app.api as api
+
+        answer, _, line = self._run(kw=self._outage_kw(),
+                                    answer_body=_stream_body([{"response": self.chat_literal}]))
+        self.assertIn("unavailable", answer.lower())
+        self.assertIn("try again", answer.lower())
+        for leak in ("409", "http_error", "oMLX", "LightRAG", "keyword", "traceback"):
+            self.assertNotIn(leak, answer)
+        # The log keeps what the message cannot say, and never the question itself.
+        self.assertEqual(line["keyword_failure_reasons"], ["http_error"] * 3)
+        dumped = json.dumps(line)
+        self.assertNotIn("demurrage", dumped)
+
+    # ── answer-stage failures ───────────────────────────────────────────
+    def test_answer_call_raising_is_visible_and_logged_on_the_answer_stage(self):
+        import app.api as api
+
+        answer, _, line = self._run(kw=self._good_kw(), answer_body=RuntimeError("upstream 500"))
+        self.assertEqual(answer, api.ANSWER_SERVICE_UNAVAILABLE_MESSAGE)
+        self.assertTrue(line["llm_unavailable"])
+        self.assertEqual(line["failure_stage"], "answer")
+        self.assertEqual(type(line.get("exception")).__name__, "RuntimeError")
+
+    def test_answer_call_raising_is_visible_even_with_keywords_off(self):
+        import app.api as api
+
+        answer, _, line = self._run(kw=None, answer_body=RuntimeError("upstream 500"),
+                                    supply=False)
+        self.assertEqual(answer, api.ANSWER_SERVICE_UNAVAILABLE_MESSAGE)
+        self.assertEqual(line["failure_stage"], "answer")
+        self.assertEqual(line["keyword_source"], "off")
+
+    # ── what must stay exactly as it is ─────────────────────────────────
+    def test_genuine_no_context_with_good_keywords_keeps_the_literal_and_is_loggable(self):
+        # Keyword step succeeded, retrieval found nothing: this IS the corpus telling us it
+        # has nothing relevant. The text is untouched and nothing claims an outage. It is now
+        # countable as canned_failure on BOTH literals, which it was not before.
+        for literal in (self.chat_literal, self.old_literal):
+            with self.subTest(literal=literal[:20]):
+                answer, _, line = self._run(kw=self._good_kw(),
+                                            answer_body=_stream_body([{"response": literal}]))
+                self.assertEqual(answer.strip(), literal)
+                self.assertFalse(line["llm_unavailable"])
+                self.assertIsNone(line["failure_stage"])
+                self.assertFalse(line["honest_failure"])
+                self.assertTrue(line["canned_failure"])
+
+    def test_both_lists_empty_on_a_content_free_prompt_is_not_an_outage(self):
+        # "say hello" has nothing to extract: both_lists_empty is the NORMAL reason there,
+        # so it must never be reported as the service being down. Today's honest keyword
+        # message on a canned answer is pre-existing issue-08 behaviour and stays.
+        from app.keywords import KeywordResult
+        from app.api import KEYWORD_HONEST_FAILURE_MESSAGE
+
+        kw = KeywordResult([], ["say hello"], "fallback", 3, ["both_lists_empty"] * 3,
+                           seeded=True)
+        answer, _, line = self._run(kw=kw,
+                                    answer_body=_stream_body([{"response": self.chat_literal}]))
+        self.assertEqual(answer, KEYWORD_HONEST_FAILURE_MESSAGE)
+        self.assertFalse(line["llm_unavailable"])
+        self.assertIsNone(line["failure_stage"])
+        self.assertTrue(line["honest_failure"])
+
+    def test_a_single_bad_completion_that_a_retry_recovers_is_not_an_outage(self):
+        from app.keywords import KeywordResult
+
+        kw = KeywordResult(["demurrage rate"], ["demurrage"], "llm", 2, ["no_json_found"])
+        answer, _, line = self._run(kw=kw,
+                                    answer_body=_stream_body([{"response": self.chat_literal}]))
+        self.assertEqual(answer.strip(), self.chat_literal)
+        self.assertFalse(line["llm_unavailable"])
+        self.assertTrue(line["canned_failure"])
+
+    def test_task_prompts_keep_returning_nothing(self):
+        # OpenWebUI task prompts (titles, tags) are UI-internal generations. Putting a
+        # "service unavailable" sentence into one would land in a chat title, so the task
+        # path keeps its old silent behaviour; the exception line still names the failure.
+        import app.api as api
+
+        self.settings.bridge_task_shortcircuit = True
+        payload = {"model": "lightrag:latest", "messages": [{"role": "user", "content":
+                    "### Task: Generate a short title for the user's prompt"}]}
+        with patch.object(api, "client") as client, \
+             patch.object(api, "emit_bridge_log") as emit:
+            client.proxy = AsyncMock(side_effect=RuntimeError("upstream 409"))
+            emit.side_effect = lambda fields, **kwarg: None
+            answer = _run_async(api.answer_ollama_bridge_direct(payload))
+        self.assertEqual(answer, "")
+
+    # ── the doors carry it ──────────────────────────────────────────────
+    def _door(self, path: str, body: dict, *, headers: dict | None = None):
+        import httpx
+
+        async def call():
+            transport = httpx.ASGITransport(app=api.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as c:
+                return await c.post(path, json=body, headers=headers or {})
+
+        return _run_async(call())
+
+    def _bridge_failure_through_door(self, path: str, body: dict, *, headers=None):
+        import app.api as api
+
+        self.settings.bridge_backend = "lightrag_direct"
+        self.settings.bridge_keyword_supply = True
+        self.settings.bridge_sources_enabled = True
+        self.settings.bridge_empty_retries = 0
+        kw = self._outage_kw()
+        body_stream = _stream_body([{"response": self.chat_literal}])
+        with patch.object(api, "client") as client, \
+             patch.object(api, "extract_keywords", AsyncMock(return_value=kw)), \
+             patch.object(api, "emit_bridge_log"):
+            client.proxy = AsyncMock(return_value=_Resp(body_stream))
+            return self._door(path, body, headers=headers)
+
+    def test_ollama_door_carries_the_message_json_and_ndjson(self):
+        import app.api as api
+
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                resp = self._bridge_failure_through_door(
+                    "/api/chat", {"model": "lightrag:latest",
+                                  "messages": [{"role": "user", "content": "demurrage?"}],
+                                  "stream": stream})
+                self.assertEqual(resp.status_code, 200)
+                self.assertIn("unavailable", resp.text.lower())
+                self.assertNotIn("No relevant context", resp.text)
+                if stream:
+                    line = json.loads(resp.text.strip().splitlines()[-1])
+                    self.assertIn("unavailable", line["message"]["content"].lower())
+                else:
+                    self.assertIn("unavailable",
+                                  json.loads(resp.text)["message"]["content"].lower())
+
+    def test_openai_door_carries_the_message_json_and_sse(self):
+        import app.api as api
+
+        saved_key = api.settings.rag_api_key
+        api.settings.rag_api_key = "test-visible-key"
+        try:
+            headers = {"Authorization": "Bearer test-visible-key"}
+            for stream in (False, True):
+                with self.subTest(stream=stream):
+                    resp = self._bridge_failure_through_door(
+                        "/v1/chat/completions",
+                        {"model": "raggle:latest",
+                         "messages": [{"role": "user", "content": "demurrage?"}],
+                         "stream": stream},
+                        headers=headers)
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertIn("unavailable", resp.text.lower())
+                    self.assertNotIn("No relevant context", resp.text)
+                    if stream:
+                        chunks = [json.loads(l[len("data: "):])
+                                  for l in resp.text.splitlines()
+                                  if l.startswith("data: ") and l != "data: [DONE]"]
+                        content = "".join(
+                            (c.get("choices", [{}])[0].get("delta") or {}).get("content") or ""
+                            for c in chunks)
+                        self.assertIn("unavailable", content.lower())
+                    else:
+                        body = json.loads(resp.text)
+                        content = body["choices"][0]["message"]["content"]
+                        self.assertIn("unavailable", content.lower())
+        finally:
+            api.settings.rag_api_key = saved_key
 
 
 if __name__ == "__main__":

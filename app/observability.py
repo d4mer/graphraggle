@@ -88,6 +88,20 @@ CANNED_FAILURE_RESPONSE = (
     "Sorry, I'm not able to provide an answer to that question.[no-context]"
 )
 
+# A second no-context literal, and the one the 2026-12-15 incident actually returned.
+# LightRAG's chat route answers "nothing retrieved" with this 40-character sentence at
+# HTTP 200 — `app/api/routers/query_routes.py` in the v1.5.7 image, its no-context early
+# returns near :616 and :721 (read off the incident's stack of evidence in
+# agents/lead/briefs/worker-visible-llm-failure.md, not out of the image itself). It is a
+# different string from PROMPTS["fail_response"] above. Only one of the two was recognised
+# here, so an unavailable answer LLM looked like an ordinary `canned_failure=false` answer in
+# the log and in the UI. Both literals are now detected; a genuine "nothing relevant in the
+# corpus" still reads the same to the user and is still distinguished in the log by whether the
+# gateway's own steps failed.
+NO_CONTEXT_CHAT_RESPONSE = "No relevant context found for the query."
+
+CANNED_FAILURE_RESPONSES = (CANNED_FAILURE_RESPONSE, NO_CONTEXT_CHAT_RESPONSE)
+
 
 def new_request_id() -> str:
     """Short request id, also returned in the response envelope ``meta``."""
@@ -99,10 +113,17 @@ def prompt_sha256(text: str) -> str:
 
 
 def is_canned_failure(answer: str) -> bool:
-    """True when the answer is LightRAG's canned no-context response."""
+    """True when the answer is one of LightRAG's canned no-context responses.
+
+    Two literals, because the image has two (see `CANNED_FAILURE_RESPONSES`). Matching both
+    is what makes an infrastructure failure countable: before this, the chat-route literal
+    passed through as a normal answer and as `canned_failure=false`.
+    """
     if not isinstance(answer, str):
         return False
-    return CANNED_FAILURE_RESPONSE in answer or answer.strip() == CANNED_FAILURE_RESPONSE
+    stripped = answer.strip()
+    return any(literal in answer or stripped == literal
+               for literal in CANNED_FAILURE_RESPONSES)
 
 
 class StageTimer:
@@ -215,6 +236,8 @@ def emit_bridge_log(
     reference_count: int = 0,
     canned_failure: bool = False,
     honest_failure: bool = False,
+    llm_unavailable: bool = False,
+    failure_stage: Optional[str] = None,
     keyword_source: str = "off",
     keyword_attempts: int = 0,
     keyword_failure_reasons: Optional[list] = None,
@@ -261,6 +284,14 @@ def emit_bridge_log(
                 # Issue-08 keyword fix. Counts and enum strings only: keyword
                 # lists are query-text derivatives and are never logged.
                 "honest_failure": bool(honest_failure),
+                # Visible-failure rule (2026-12-15): `llm_unavailable` is true exactly when
+                # the user was told the answer service is unavailable, and `failure_stage`
+                # names which of our two LLM dependencies failed — "keyword" (the gateway's
+                # own keyword step exhausted its attempts on an infrastructure reason) or
+                # "answer" (the retrieval/answer call itself raised, or came back with no
+                # answer text at all). A genuine no-context result sets neither.
+                "llm_unavailable": bool(llm_unavailable),
+                "failure_stage": failure_stage,
                 "keyword_source": keyword_source,
                 "keyword_attempts": keyword_attempts,
                 "keyword_failure_reasons": list(keyword_failure_reasons or []),

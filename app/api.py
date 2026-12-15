@@ -57,6 +57,7 @@ from .keywords import (
     KeywordResult,
     attach_keywords,
     extract_keywords,
+    is_infrastructure_failure,
     mode_uses_keyword_extraction,
     prepare_keywords,
 )
@@ -125,6 +126,18 @@ OPENWEBUI_TASK_PREFIX = "### Task:"
 KEYWORD_HONEST_FAILURE_MESSAGE = (
     "I couldn't retrieve context for that question (the keyword step failed). "
     "Please try rephrasing or ask again."
+)
+
+# Visible infrastructure failure (2026-12-15). Between 04:33 and 05:42 CET the production
+# answer LLM returned HTTP 409 "unavailable after a previous load failure", and for ~35
+# minutes every OpenWebUI answer was LightRAG's 40-character no-context literal at HTTP 200
+# with reference_count=0 — indistinguishable from "nothing relevant in the corpus", and
+# nobody noticed. One fixed sentence, no internals: the user needs to know the question was
+# not answered and that waiting helps. Diagnostics stay in the log line
+# (`llm_unavailable`, `failure_stage`, `keyword_failure_reasons`).
+ANSWER_SERVICE_UNAVAILABLE_MESSAGE = (
+    "The answer service is unavailable right now, so this question was not answered. "
+    "Please try again in a few minutes."
 )
 
 # Recognized reasoning boundary pairs (opening, closing). Built by
@@ -455,6 +468,22 @@ def _keyword_log_fields(kw: Any, kw_step_ms: int) -> dict[str, Any]:
     }
 
 
+def _keyword_infra_failure(kw: Any) -> bool:
+    """True when the gateway's keyword step exhausted every attempt on an outage.
+
+    Deliberately narrow, because this drives a user-visible claim:
+
+    * `source == "fallback"` means every attempt failed, so a single bad completion that a
+      retry recovered is not it;
+    * `is_infrastructure_failure` means at least one failure was http_error/timeout — a
+      409 storm or a dead model endpoint, not a model that answered badly;
+    * `both_lists_empty`/`empty_text` are not in that set at all, so a content-free prompt
+      like "say hello" stays exactly as silent as it is today.
+    """
+    return (kw is not None and getattr(kw, "source", None) == "fallback"
+            and is_infrastructure_failure(getattr(kw, "failure_reasons", [])))
+
+
 def _rewrite_log_fields(rw: Any, rw_step_ms: int) -> dict[str, Any]:
     """Rewrite-step observability for the bridge log line (GRAG-41).
 
@@ -646,12 +675,15 @@ async def answer_ollama_bridge_direct(payload: dict[str, Any], request_id: str |
             content_type="application/json",
         )
     except Exception as exc:
-        # Explicit marker for the silent-empty failure mode: the bridge still
-        # returns "" this round, but the error line names the exception class.
+        # The answer/answer-generation call itself failed — LightRAG raises for any 4xx/5xx
+        # from its own LLM (which is exactly what a 409 from oMLX looks like). Since
+        # 2026-12-15 the user is told so instead of receiving a blank reply, and the log
+        # says why: `failure_stage="answer"` plus the exception class.
         # A raised request is never retried - only a 200 with no answer text.
         _safe_emit_bridge(log_fields, exception=exc, empty_retries_used=empty_retries_used,
+                          llm_unavailable=True, failure_stage="answer",
                           **kw_log, **rw_log)
-        return ""
+        return ANSWER_SERVICE_UNAVAILABLE_MESSAGE
     raw_text, stripped = extract_stream_response_parts(resp.content)
     # oMLX on the production host sometimes ends the answer stream early:
     # HTTP 200, zero answer words (seen once in 40 requests, after 641 s), and
@@ -677,22 +709,47 @@ async def answer_ollama_bridge_direct(payload: dict[str, Any], request_id: str |
         raw_text, stripped = extract_stream_response_parts(resp.content)
     answer = stripped
     honest_failure = False
+    llm_unavailable = False
+    failure_stage = None
     if not answer:
-        # Honest failure: the keyword step fell back and retrieval produced
-        # nothing - say so instead of returning a blank answer.
-        if kw is not None and kw.source == "fallback":
+        # Three different no-answer outcomes, and the user used to get the same blank
+        # reply for all of them.
+        if _keyword_infra_failure(kw):
+            # Our keyword step exhausted every attempt on an outage, and retrieval then had
+            # nothing to work with. The honest explanation is the outage, not the corpus.
+            llm_unavailable = True
+            failure_stage = "keyword"
+            answer = ANSWER_SERVICE_UNAVAILABLE_MESSAGE
+        elif kw is not None and kw.source == "fallback":
+            # The keyword step fell back for a quality reason (bad completion, not an
+            # outage): today's honest message, unchanged.
             honest_failure = True
             answer = KEYWORD_HONEST_FAILURE_MESSAGE
+        else:
+            # 2026-12-15: a 200 with zero answer words, after the empty-retry pass, is the
+            # answer model failing to answer — a blank bubble is how that hid. Keywords were
+            # fine, so there is no "rephrase" advice to give; the only honest sentence is the
+            # outage one. A genuine "nothing relevant" is NOT this: it comes back as one of
+            # LightRAG's no-context literals, below, and stays untouched.
+            llm_unavailable = True
+            failure_stage = "answer"
+            answer = ANSWER_SERVICE_UNAVAILABLE_MESSAGE
         _safe_emit_bridge(
             log_fields,
             status=getattr(resp, "status_code", None),
             answer_chars_raw=len(raw_text),
             reasoning_chars_removed=max(0, len(raw_text) - len(stripped)),
-            answer_chars_final=len(answer),
-            answer_words_final=len(answer.split()),
+            # These two count the answer the MODEL produced, which is empty here — that is
+            # what `answer_empty_after_strip` / `reasoning_only` are for (G3 category 4).
+            # The substituted sentence is reported by `llm_unavailable` and `failure_stage`,
+            # so keeping these honest about the model costs nothing.
+            answer_chars_final=len(stripped),
+            answer_words_final=0,
             reference_count=0,
             canned_failure=False,
             honest_failure=honest_failure,
+            llm_unavailable=llm_unavailable,
+            failure_stage=failure_stage,
             empty_retries_used=empty_retries_used,
             **kw_log,
             **rw_log,
@@ -717,7 +774,16 @@ async def answer_ollama_bridge_direct(payload: dict[str, Any], request_id: str |
         # The citations exactly as the Sources block sees them, for the
         # OpenAI-compatible door's annotations. A sink never changes this answer.
         citation_sink.extend(citations)
-    if canned and kw is not None and kw.source == "fallback":
+    if canned and _keyword_infra_failure(kw):
+        # The 2026-12-15 incident, in one branch: 409s in the keyword step, empty keyword
+        # lists, retrieval found nothing, LightRAG returned its no-context literal at HTTP
+        # 200. "No relevant context found for the query" was not a statement about the
+        # corpus, and the user is not told that any more.
+        llm_unavailable = True
+        failure_stage = "keyword"
+        answer = ANSWER_SERVICE_UNAVAILABLE_MESSAGE
+        canned = False
+    elif canned and kw is not None and kw.source == "fallback":
         # Honest failure: fallback keywords and still the canned no-context
         # text. A successful LLM-keyword request never gets this message.
         honest_failure = True
@@ -735,6 +801,8 @@ async def answer_ollama_bridge_direct(payload: dict[str, Any], request_id: str |
         reference_count=len(citations),
         canned_failure=canned,
         honest_failure=honest_failure,
+        llm_unavailable=llm_unavailable,
+        failure_stage=failure_stage,
         empty_retries_used=empty_retries_used,
         **kw_log,
         **rw_log,
@@ -757,8 +825,21 @@ async def answer_ollama_bridge_pipeline(prompt: str, history: list[dict[str, str
     data = envelope.data if isinstance(envelope.data, dict) else {}
     answer = data.get("answer") if isinstance(data, dict) else None
     answer = answer.strip() if isinstance(answer, str) else ""
+    # The gateway door already records its own keyword step in the envelope, and this path
+    # writes no bridge log line of its own — the door writes the query line with the reasons.
+    # So the outage is read from the envelope, and only the user-visible sentence changes here.
+    query_scope = data.get("query_scope") if isinstance(data.get("query_scope"), dict) else {}
+    keyword_step = (query_scope.get("keyword_step")
+                    if isinstance(query_scope.get("keyword_step"), dict) else {})
+    keyword_outage = ("fallback" in list(keyword_step.get("sources") or [])
+                      and is_infrastructure_failure(keyword_step.get("failure_reasons") or []))
     if not answer:
-        return ""
+        # The door ran its own naive fallback pass and still produced no answer text. A blank
+        # bubble is how this hid on the direct path too (2026-12-15); same rule, same sentence.
+        return ANSWER_SERVICE_UNAVAILABLE_MESSAGE
+    if is_canned_failure(answer) and keyword_outage:
+        # The incident, arriving through the door instead of directly from LightRAG.
+        return ANSWER_SERVICE_UNAVAILABLE_MESSAGE
     citations = data.get("citations") if isinstance(data, dict) else None
     if isinstance(citations, list):
         if citation_sink is not None:
