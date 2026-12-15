@@ -41,3 +41,6 @@ is the single user. You never push to GitHub (the lead integrates and pushes).
 Repo root (your cwd) is the lead's repo checkout on sigma: read briefs from `agents/lead/briefs/`
 (committed, pushed). The Thinkpad holds the live stack, `docs/ops/` runbooks, and scratch.
 Durable state: `agents/ops/startup/context.md`; rewrite it before you compact or finish a session.
+
+## Plane
+Track your assigned work in Plane exactly as described in agents/plane-workflow.md: In Progress when you start, milestone comments (no corpus text), In Review when done, never Done.

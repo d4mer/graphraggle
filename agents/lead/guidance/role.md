@@ -10,3 +10,6 @@
 - Verify before pushing: the full pytest suite must pass.
 - Do not deploy or change production systems on your own; propose, and wait for
   the operator.
+
+## Plane
+I assign issues by name in the queue row, close them (Done) after verifying the seat report, or send them back with a comment. See agents/plane-workflow.md.

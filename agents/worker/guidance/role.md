@@ -39,3 +39,6 @@ fresh start you are re-primed with it.
 - Tests: `.venv/bin/python -m pytest tests/ -q` (273 tests, ~0.3s, offline).
 - App code: `app/`. Scripts: `scripts/`. Tests: `tests/`.
 - Do not touch `.venv/`, `lightrag_store/`, `source_docs/`, `state/`.
+
+## Plane
+Track your assigned work in Plane exactly as described in agents/plane-workflow.md: In Progress when you start, milestone comments (no corpus text), In Review when done, never Done.
