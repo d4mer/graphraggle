@@ -1,124 +1,150 @@
 # worker — startup context
 
-Updated: 2026-12-14 ~18:55Z, after the lead merged compose-pin and I cleaned up.
+Updated: 2026-12-15 ~07:10Z, after the lead merged+pushed **bridge-visible-failure** and I
+cleaned up the worktree and branch.
 
 ## Identity / first moves after a restart
 
 ```bash
-rig whoami --json                 # seat: worker @ graphraggle
+rig whoami --json                 # seat: dev.worker @ graphraggle (session dev-worker@graphraggle)
 rig queue list --owned
-rig queue inbox-pending
+rig queue inbox-pending dev-worker@graphraggle
 ```
+
+Note `rig queue inbox-pending` now **requires** the destination session argument.
 
 Then read this file. Repo: `/home/maverick/work/graphraggle` (cwd). Venv: `.venv/` (Python
 3.14, no tiktoken → our token counter is a conservative overcount).
 Tests: `.venv/bin/python -m pytest tests/ -q`.
-**Current baseline (`origin/master` == local `master`, checked ~18:50Z): 1903 passed /
-2 skipped / 2 warnings / 330 subtests.** Verify again before comparing numbers after a merge.
+**Current baseline (`origin/master` == local `master` == `b9c5762`): 1923 passed / 2 skipped /
+2 warnings / 346 subtests.** Verify again before comparing numbers after a merge.
 
 ## State of play
 
 Nothing in my queue: `rig queue list --owned` → `[]`,
-`rig queue inbox-pending worker@graphraggle` → `[]`. Waiting for the next assignment.
+`rig queue inbox-pending dev-worker@graphraggle` → `[]`. Standing by for the next assignment.
 
 * processed folder — merged (older)
 * LLM fallback + keyword fix — merged `8f557d0`
 * qwen4-35b primary / sigma fallback — merged `119f75e`
 * bounded-cost rerank gate — merged `0f242bc`
-* **bge GPU upstream for the gate — MERGED as `3778f71`** (commits `6858a0b` code+tests,
-  `fafa765` docs, plus my context commit `1b2c21a`). Worktree `../graphraggle-gate-bge`
-  removed and branch `worker/gate-bge` deleted with `git branch -d` (which proves the merge).
-  Report kept at `/home/maverick/work/patches/gate-bge/handoff-body.md`.
-* **GPU-runbook docs fix — MERGED as `682aac5`** (row `qitem-20261214163858-e6efa92f6fa496cd`,
-  one commit `80117f9`, docs only). Worktree `../graphraggle-gpu-docs` removed and branch
-  `worker/gpu-docs-fix` deleted with `git branch -d` (proves the merge). Report kept at
-  `/home/maverick/work/patches/gpu-docs/handoff-body.md`. Lead took the deployed-`.env`
-  model-id check.
-* **Compose image pin — MERGED (`2ccea4b`) and pushed.** Row
-  `qitem-20261214182111-7b97341b8037bffd`, commits `eab1cd5` (compose + tests) and `8005827`
-  (docs + installer comments). Worktree `../graphraggle-compose-pin` removed and branch
-  `worker/compose-pin` deleted with `git branch -d` (proves the merge). Report kept at
-  `/home/maverick/work/patches/compose-pin/handoff-body.md`. Still owed by **ops**: the
-  Thinkpad's own `compose.yml`/`.env` edit (set `GATEWAY_IMAGE_TAG`).
-* **New on master, not mine:** brief `86b7185` — *ops* deploys bge rerank (sigma GPU service +
-  gate image `rerank-gpu-1` + production settings), operator GO. If the deploy finds a gate
-  problem, that work will come back here; the gate facts are in
-  `docs/ops/rerank-gpu-runbook.md` and the numbers in the change-log entry of 2026-12-14.
+* bge GPU upstream for the gate — merged `3778f71`
+* GPU-runbook docs fix — merged `682aac5`
+* Compose image pin — merged `2ccea4b`
+* **Visible LLM/keyword failure on the bridge — MERGED and PUSHED as `b9c5762`** (row
+  `qitem-20261215062809-804f4001b48b7aea`; my commits `8daf51a` code+tests, `54da1e8` docs).
+  Worktree `../graphraggle-bridge-visible` removed and branch `worker/bridge-visible-failure`
+  deleted with `git branch -d` (proves the merge). Report kept at
+  `/home/maverick/work/patches/bridge-visible/handoff-body.md`. The lead read my finding about
+  the order-dependent rewrite test and decided: **no queue row for it, they'll decide later.**
+* New on master, not mine: the 2026-12-15 incident handoff `9377731` (embeddings moved to sigma,
+  `BRIDGE_MAX_TOTAL_TOKENS=64000` live, the qwen4 outage that produced this row), plus briefs
+  for *ops* (`max_total_tokens` 64000 capture, `chunk_top_k=60` sweep, host compose pin) and
+  *hermes* (answer-quality judges). If any of those find a code problem it will come here.
 
-## What the bge change is (one paragraph, for the next seat)
+## What the visible-failure change is (one paragraph, for the next seat)
 
-The gate can now talk to llama.cpp's bge-reranker-v2-m3 on sigma's 2060 SUPER
-(`http://192.168.1.195:8083/v1/rerank`), which measured **90/100** on the 100-probe replay
-against 87 unreranked and 81 for jina-on-macbookm1. Three settings:
-`RERANK_GATE_UPSTREAM_SCORE_TRANSFORM` (`none` default; `sigmoid` maps raw logits −11..+12 to
-(0,1) monotonically), `RERANK_GATE_UPSTREAM_MAX_DOC_TOKENS` (7500, **clamps**
-`MAX_TOKENS_PER_DOC`, inert at the shipped 768 — the upstream 500s above its `-c 8192`), and
-`RERANK_GATE_SHRINK_RETRY_ON_500` (default **true** — the one default that is not "exactly as
-before": one resend without the batch's largest document, positional response reading).
-Transform is applied *before* assembly so the neutral tail can never outrank a real score;
-the cache stores the *upstream's* number, not the transformed one. Counters: `http_500`,
-`retries_500_shrink`, `documents_dropped_oversized`, `scores_out_of_band`.
-Docs: `docs/ops/rerank-gpu-runbook.md` (server unit pinned by GPU UUID, `.env` checklist,
-rollback, 7 post-deploy measurements). **Still dark** — `RERANK_GATE_ENABLED=false`, gate
-stays off until the operator says deploy.
+2026-12-15 04:33–05:42 CET the answer LLM (qwen4-35b on macbookm1 oMLX) returned HTTP 409
+("unavailable after a previous load failure"), the gateway's keyword step exhausted 3/3 attempts
+with empty lists, retrieval had nothing, and LightRAG answered **every** question with
+`No relevant context found for the query.` at HTTP 200, `reference_count=0` — for ~35 minutes an
+outage was indistinguishable from a corpus with nothing relevant. Two bugs: `is_canned_failure`
+matched only one of the image's **two** no-context literals, and nothing in the bridge separated
+"an LLM failed" from "the corpus is quiet". Now `app/observability.py` has
+`NO_CONTEXT_CHAT_RESPONSE` + `CANNED_FAILURE_RESPONSES` (both matched — this also fixed
+`canned_failure` on the gateway door's own query line, which computes it there), the bridge line
+gained **`llm_unavailable`** and **`failure_stage`** (`keyword`|`answer`|null), `app/keywords.py`
+gained `INFRASTRUCTURE_REASONS = {http_error, timeout}` + `is_infrastructure_failure()`, and
+`answer_ollama_bridge_direct` / `answer_ollama_bridge_pipeline` substitute
+`ANSWER_SERVICE_UNAVAILABLE_MESSAGE` ("The answer service is unavailable right now, so this
+question was not answered. Please try again in a few minutes.") when the answer/retrieval call
+raised (was `return ""`), when it returned 200 with no answer text after `BRIDGE_EMPTY_RETRIES`
+(was `""`), or on keyword `fallback` with an infrastructure reason plus a no-context literal.
+**Deliberately unchanged:** quality fallbacks (`no_json_found`, `thought_dump`, `missing_keys`)
+keep the honest keyword message; `both_lists_empty` (normal on "say hello") is not an outage; a
+successful keyword step plus a literal returns the literal untouched (now `canned_failure=true`);
+OpenWebUI task prompts still return `""` so an error sentence cannot land in a chat title; no new
+settings, no retries, no timeouts. Docs: `docs/04-troubleshooting.md` "Telling an outage from a
+corpus that has nothing" (three-row table + the two `podman logs` counts), `docs/06`, and the
+2026-12-15 change-log entry.
 
-## Facts the deploy proved (do not re-derive)
+## Facts worth keeping (do not re-derive)
 
-* This llama-server **rejects a GPU UUID in `--device`** (`invalid device: GPU-…`). Pin with
-  `Environment=CUDA_VISIBLE_DEVICES=<2060 SUPER UUID>` + `--device CUDA0`.
-* `/v1/rerank` **echoes the request's `model` field** (file path if omitted) and **401s without
-  the bearer key**. The model id is therefore ours: `bge-reranker-v2-m3-Q8_0` in both
-  `RERANK_MODEL` and `RERANK_GATE_MODEL`, never a path (it keys the score cache).
-* Deployed sigma unit settings: `Restart=always RestartSec=5 Nice=10`, port 8083,
-  `--api-key-file ~/rag-rerank/.key`.
-* Production deploy: operator GO, gateway images `local/rag-gateway:rerank-gpu-1` (tag
-  `rerank-gpu-1` = master `3778f71`), brief `agents/lead/briefs/ops-deploy-bge-rerank.md`.
-  Ops report lives on the Thinkpad: `~/rag-project/scratch/rerank-gpu/REPORT.md`.
+* LightRAG v1.5.7 has **two** no-context strings: `PROMPTS["fail_response"]`
+  (`Sorry, I'm not able to provide an answer to that question.[no-context]`) and the chat route's
+  `No relevant context found for the query.` — per the incident brief the latter is at
+  `app/api/routers/query_routes.py` ~:616/:721 in the image (I did not read the image myself).
+* `extract_keywords` classifies by exception, and `_http_post_chat` calls `raise_for_status()`, so
+  409/5xx, connection refused, DNS and a 200-with-a-broken-body-shape all land in `http_error`.
+  `unexpected_error` means *our* code raised around the call (`keyword_source="error"`) and is
+  deliberately **not** an infrastructure reason.
+* `answer_ollama_bridge_pipeline` (`BRIDGE_BACKEND=gateway_pipeline`, non-default) writes **no
+  bridge log line** — read the gateway door's query line for it. A hard failure of the door still
+  propagates as a door 500 (loud, left alone).
+* The `/query` gateway door does **not** fail on a keyword outage: `ok=true`, `data.answer` = the
+  literal, its naive fallback pass not triggered (the literal is non-empty), reasons visible in
+  `data.query_scope.keyword_step` (`sources`, `attempts`, `failure_reasons`, `seeded`). Left alone
+  on purpose: its callers are programs.
+* The gateway **does** call `/query/data` — `app/scoped_pass.py:252` in `retrieve_context`, only
+  reached by the company-scoped pass (`COMPANY_FROM_QUESTION` +
+  `COMPANY_SCOPE_ENFORCEMENT=retrieval`; production runs `citations`). A 500 there is already
+  caught → `retrieval_errors["/query/data"]`, `retrieval_route: "query"`,
+  `retrieval_fallback_reason: "query_data_http_500"`, retrieval via `/query`; the widening round
+  returns empty with `wider_round_no_query_fallback:query_data_http_500`.
+
+## Gate / rerank facts (still true)
+
+* Gate is **live in production** since 2026-12-14: `local/rag-gateway:rerank-gpu-1`,
+  bge-reranker-v2-m3 Q8_0 on sigma's RTX 2060 SUPER (`192.168.1.195:8083`),
+  `RERANK_GATE_UPSTREAM_SCORE_TRANSFORM=sigmoid`, `RERANK_GATE_MAX_TOKENS_PER_DOC=7500`,
+  `RERANK_GATE_TOTAL_TOKEN_BUDGET=0` (off), `RERANK_GATE_UPSTREAM_TIMEOUT=120` with
+  `RERANK_TIMEOUT=180` (LightRAG's must stay the larger), `MIN_RERANK_SCORE=0.0` (must stay at
+  0.0), `RERANK_ENABLED=false`. Values as documented in `docs/05-known-good-config.md` (~:514).
+* This llama-server **rejects a GPU UUID in `--device`**; pin with
+  `Environment=CUDA_VISIBLE_DEVICES=<2060 SUPER UUID>` + `--device CUDA0`. `/v1/rerank` echoes the
+  request's `model` field and 401s without the bearer key, so the model id is ours:
+  `bge-reranker-v2-m3-Q8_0` in both `RERANK_MODEL` and `RERANK_GATE_MODEL`, never a path.
+* `docs/ops/rerank-gpu-runbook.md` §4–6 is the troubleshooting path; the one gate default that is
+  not "exactly as before" is `RERANK_GATE_SHRINK_RETRY_ON_500=true`.
 
 ## Compose facts (since 2026-12-14, after `worker/compose-pin`)
 
 * Repo `compose.yml` has **no `build:`** for `gateway-api`/`ingest-worker`; their image is
   `local/rag-gateway:${GATEWAY_IMAGE_TAG:-latest}` with `pull_policy: never`. Build on purpose:
   `docker compose -f compose.yml -f compose.build.yml build` from a checkout of the tag.
-* Production pins `GATEWAY_IMAGE_TAG=rerank-gpu-1` in the host `.env`; retagging `:latest` no
-  longer decides what starts. `pull_policy: never` means the tag must already be on the host —
-  a refused start is the intended loud failure (vs the 2026-12-14 near-miss: `~/rag-project` is
-  not a git checkout of master, so `up --build` there would have rebuilt a gateway without
-  `app/rerank_gate.py`).
-* `scripts/install_rag_stack.sh` deliberately still generates a compose **with** build blocks and
-  `:latest`, and still runs `up -d --build` — first install has no image to name. Its
-  generated output must stay byte-identical; `tests/test_compose_config.py` pins that.
-* Guard tests in `tests/test_compose_config.py`: no build block, pinned variable (no literal
-  `:latest`), `pull_policy: never`, `compose.build.yml` builds both and retags nothing, **every
-  `${VAR:-…}` in compose.yml must be documented in a live doc**, installer build path intact.
-* Stricter option offered but not taken: `${GATEWAY_IMAGE_TAG:?set in .env}` would make an unset
-  pin a hard failure. Lead's call; changes behaviour for hosts relying on the `latest` default.
+* Production pins `GATEWAY_IMAGE_TAG` in the host `.env`; retagging `:latest` no longer decides
+  what starts. `compose.build.yml` may define builds and **nothing else** — no `image:`, no
+  `pull_policy:`. Guard tests in `tests/test_compose_config.py` pin all of this, including that
+  every `${VAR:-…}` in `compose.yml` is documented in a live doc, and that the installer's
+  generated compose stays byte-identical.
 
 ## Open items I reported but did not touch (lead's call)
 
-1. `RERANK_ENABLED` (gateway citation reranker, `app/rerank.py` → `app/api.py:1656`) reads the
-   **same** `RERANK_BINDING_HOST` that must point at the gate. Runbook says leave it `false`;
-   the real fix is its own variable.
-2. Model sha256 recorded abbreviated (`a43c7c9b…aa1d3`); full value lives in
-   `~/rag-rerank/REPORT.md` on sigma.
-3. **Deploy brief `86b7185` still contradicts the corrected docs** (flagged in the docs-fix
-   handoff, not edited by me): C3 says set the model ids to "the model id the server reports"
-   — that can put a **path** in `RERANK_MODEL`/`RERANK_GATE_MODEL` and make the cache key
-   path-bound; A1 says `Restart=on-failure` where the runbook now documents `always`. Worth
-   checking the deployed `.env` reads `bge-reranker-v2-m3-Q8_0` in both places.
-4. `scripts/install_rag_stack.sh` still bakes `LLM_MODEL=qwen3.6-35b` (lead: "noted, not now").
+1. **`TestStandaloneRewriteBridge.test_real_rewrite_skips_without_network` fails on untouched
+   master when `tests/test_ollama_bridge.py` runs alone** (`'off' != 'skipped_no_history'`) — a
+   settings leak from an earlier class; green only in full-suite order. Reproduce:
+   `.venv/bin/python -m pytest tests/test_ollama_bridge.py -q`. **Lead: "queue no work, I will
+   decide later."** Do not fix unasked; do mention it if it bites.
+2. `RERANK_ENABLED` (gateway citation reranker, `app/rerank.py` → `app/api.py`) reads the **same**
+   `RERANK_BINDING_HOST` that must point at the gate. Runbook says leave it `false`; the real fix
+   is its own variable.
+3. Deploy brief `86b7185` still contradicts the corrected docs: C3 says use "the model id the
+   server reports" (can put a **path** in the cache key), A1 says `Restart=on-failure` where the
+   runbook documents `always`.
+4. `scripts/install_rag_stack.sh` still bakes `LLM_MODEL=qwen3.6-35b`; `APP_IMAGE` in that script
+   is a **dead knob**; the deploy built with the host's `~/rag-project/Dockerfile` while the repo
+   ships `Containerfile` (only one version-controlled).
 5. Structure chunker has no size budget — the permanent fix for 7500-token rerank documents.
-6. `APP_IMAGE` in `scripts/install_rag_stack.sh` is a **dead knob** (passed to the generator,
-   never used; the generated compose hardcodes `:latest`).
-7. The deploy built with the host's `~/rag-project/Dockerfile` while the repo ships
-   `Containerfile` — only one is version-controlled, so "built from tag X" isn't reproducible
-   from the repo alone.
-8. `docs/ops/gl10-stack2-runbook.md` still deploys by retagging `:latest` and never names its
-   project directory (`-p`/`-f`) — stale after the pin, and ambiguous about which stack it hits.
+6. `docs/ops/gl10-stack2-runbook.md` still deploys by retagging `:latest` and never names its
+   project directory (`-p`/`-f`).
+7. `is_canned_failure` matches by substring, so an answer that *quotes* either literal counts as
+   canned. Pre-existing semantics; now applies to both literals.
+8. Stricter compose pin option not taken: `${GATEWAY_IMAGE_TAG:?set in .env}`.
 
 ## Rules I keep
 
 No task, no work. Claim before starting. Stay inside the brief; report neighbours, don't fix
 them. Prove with the full suite and quote the exact line. Never `git push`. Hand back with
-`rig queue handoff <id> --to orch-lead@graphraggle --body-file <report>`. Rewrite this file
-before any compact/restart/end of session.
+`rig queue handoff <id> --to orch-lead@graphraggle --note "<files, what changed, exact test
+line>"` and keep the long report in `/home/maverick/work/patches/<row>/handoff-body.md`.
+Docs-only rows stay docs-only. Rewrite this file before any compact/restart/end of session.
