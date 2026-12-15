@@ -1,6 +1,6 @@
 # Handoff - lead
 
-Last updated: 2026-12-14 (addendum on top of the 2026-10-31 body below, which is stale where it conflicts).
+Last updated: 2026-12-15 (addendum on top of the 2026-10-31 body below, which is stale where it conflicts).
 
 ## Delta 2026-12-14 (verified: Thinkpad scratch/rerank-gpu/REPORT.md APPLIED, docker exec env, oMLX log, queue)
 - Operator: rerank on every request unusable (jina-v3 on macbookm1: 160-250K tokens, 395-762 s/question, 409 "busy"). Rerank turned OFF in prod, then replaced.
@@ -11,6 +11,10 @@ Last updated: 2026-12-14 (addendum on top of the 2026-10-31 body below, which is
 - Open hazard: host compose builds gateway from the Thinkpad working tree (no rerank_gate.py): never `--build` there. Worker row queued to pin images in the repo compose.
 - Embeddings: oMLX serializes, embedding blocks the LLM. Parity (scratch/embed-parity/REPORT.md): bge-m3 Q8 GGUF on sigma, cosine mean 0.9991, hits 85 / 87 / 86 (today / all-sigma / sigma query only), no re-embed needed. Deploy brief ops-deploy-embed-sigma.md (220e2a0): operator GO given; starts after the prod rerank replay reports (row 182111, brief ops-prod-rerank-replay.md: rerank ON vs OFF on prod store, accept if ON >= OFF-1). Embeddings then have NO fail-open.
 - Ops seat ops-runner@graphraggle (pi on sigma, rules + operator GO only; agents/ops/). Hermes still DOWN (Thinkpad OpenRig daemon bound to 127.0.0.1); Hermes restart is operator's call.
+- 2026-12-15 DONE in prod: embeddings on sigma (rag-embed-bge :8084, bge-m3 Q8 on the 2060; cosine 0.9991 vs oMLX, no re-embed; NO fail-open, 500 after ~17 s if down; EMBEDDING_TIMEOUT 30 s vs worst batch 19.8 s; chunker timeout 90 s). macbookm1 = LLM only. Host compose pinned: GATEWAY_IMAGE_TAG=rerank-gpu-1 in .env, strict ${...:?} form; repo compose.yml (2ccea4b) has no build block, compose.build.yml for explicit builds. Named prod recreates ALWAYS `up -d --no-deps <service>` (service names; env_file edits mark all services out of date; ingest-worker and open-webui still show Recreate, leave them).
+- 2026-12-15 DONE: prod rerank replay (47 docs): OFF 36/99, ON 71/99. Token-budget sweep: 64000 recovers 6 misses (A-only 0); top_k=60 at 64000 = same 77 as 100000, no gain; reranker demoted nothing; the gate scores only 32 of a median 89 merged candidates (cap, arm G not run: operator said skip). BRIDGE_MAX_TOTAL_TOKENS=64000 LIVE (bridge only; /query door still 16 chunks / LightRAG default 30000). Hermes judged 8 answers 32k vs 64k: keep 64000 (6 better, 1 equal, 1 worse; +~55 s/question). Operator declined a 'state the direct answer first' prompt change.
+- 2026-12-15 INCIDENT (not ours): macbookm1 qwen4 down ~04:33-05:42 CET while the operator converted weights (added a knowledge n-gram table, Q6 weights unchanged); bridge returned a 40-char 'No relevant context found' at HTTP 200 for ~35 min (LightRAG literal, keyword step 409 -> empty keywords). Open, unqueued: worker row so the bridge fails visibly; /query/data 500 on empty keywords.
+- Hermes seat restored 12-14 (daemon `rig daemon start --host 100.64.0.6 --no-kernel`, `rig launch thinkpad-ops ops.hermes --host thinkpad`, then `hermes chat --continue thinkpad-ops-seat -m qwen3.8-flash --in ~/rag-project`; see memory hermes-restart-procedure). Operator: LightRAG :9621 unauthenticated on the LAN, 'leave auth alone for now'.
 - Still open: structure chunker has no size budget; install_rag_stack.sh installs qwen3.6; stack2 not restored to pre-run state.
 
 ## Delta since 2026-10-31 (verified 2026-11-28 from git log + Hermes report)
