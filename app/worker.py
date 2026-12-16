@@ -112,6 +112,30 @@ def warn(message: str) -> None:
     print(f"WARNING: {message}", file=sys.stderr)
 
 
+def refresh_lexical_index(doc_path: str | None = None) -> None:
+    """GRAG-104: rebuild the gateway's lexical (BM25) index after a document reaches ingested.
+
+    The bridge's lexical leg reads this index; the ingest worker is the process that knows an
+    ingest finished (a reindex ends the same way, and the full rescan also heals drift a
+    deletion outside the worker would leave). It runs only when LightRAG's chunk store is
+    visible to this process (LEXICAL_CHUNKS_DIR — the read-only mount on the host); with the
+    mount absent this is a no-op, so an unprepared host loses nothing.
+
+    A refresh failure is never an ingest failure: the row is already ingested and queryable,
+    and the next ingest — or the rebuild command / POST /lexical/rebuild — repairs the index.
+    """
+    try:
+        from . import lexical
+        if not lexical.source_available():
+            return
+        summary = lexical.rebuild_index()
+        print(f"lexical index rebuilt after ingest of {doc_path}: "
+              f"{summary.get('chunks')} chunks / {summary.get('documents')} documents",
+              flush=True)
+    except Exception as exc:
+        warn(f"lexical index refresh failed after ingest of {doc_path}: {type(exc).__name__}")
+
+
 def sha256_of(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -1525,6 +1549,9 @@ async def poll_track(doc: dict[str, Any]) -> None:
                 # run of scripts/move_processed.py can redo it. Moving BEFORE the write would
                 # strand a row whose file had already left the scanned folder.
                 await move_processed_file(doc)
+                # GRAG-104: same trigger for the lexical index — the chunk store changed the
+                # moment this row became ingested, and this is the only process that knows it.
+                refresh_lexical_index(doc.get("path"))
         else:
             await update_document_state(
                 doc["path"],

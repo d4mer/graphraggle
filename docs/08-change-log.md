@@ -1913,3 +1913,70 @@ intact through `/api/chat` (JSON + NDJSON) and `/v1/chat/completions` (JSON + SS
 cases in `TestGatewayPipelineBridge` for the door-backed bridge, plus
 `TestInfrastructureFailureClassification` in `tests/test_keywords.py`, which drives a real
 `httpx.HTTPStatusError(409)` through `extract_keywords` rather than asserting the enum by hand.
+
+## 2026-12-16 — a lexical (BM25) retrieval leg fused by RRF, shipped off (GRAG-104)
+
+The bridge baseline says 82/100 and the failures are not spread evenly: 15 stable misses
+survive every context-widening tried so far, because they die at **candidate generation** —
+the evidence chunk never enters the pool for the answer step to read. Hermes measured the
+lever offline (`scratch/bm25-offline/VERDICT.md`, 2026-12-16): a BM25 list over the same 278
+stored chunks, fused with the bridge pool by Reciprocal Rank Fusion (K=60, pool capped at 20),
+flips 9 of the 18 pass-1 misses with **zero regressions** on the 82 hits — 82 → 91/100 with
+the Porter stemmer (the probes were authored from source text, so 91 is an upper bound, and a
+paraphrase run precedes any rollout). This lands that leg in the gateway **behind a flag,
+default OFF**; enabling it in production is a later operator GO, and rollback is the flag.
+
+What `BRIDGE_LEXICAL_ENABLED=true` changes on the bridge: instead of one `/query/stream` call,
+the gateway retrieves the dense pool through the retrieval-only `POST /query/data` (same
+payload, same supplied keywords — no new LLM call), queries its own SQLite **FTS5** index
+(`porter unicode61 remove_diacritics 2`, BM25 via `bm25()`) with the user/rewritten wording —
+deliberately never the LLM keywords — fuses the two lists by **rank** (RRF: the score scales
+are not comparable, the orders are) capped at `BRIDGE_CHUNK_TOP_K`, and answers with one
+`mode: bypass` generation over the fused chunks under `BRIDGE_MAX_TOTAL_TOKENS`, whole chunks
+only, kept set a prefix of the fused order. Net LLM calls: one, like today; the bridge already
+aggregates the stream, so nothing the user sees changes shape. Citations list the files of the
+chunks actually put in the prompt; the Sources block and the OpenAI-door sink are unchanged.
+Where rerank happens: the dense pool is still reranked by the gate inside LightRAG (untouched);
+BM25-only chunks enter the pool by BM25 rank and are not reranked — they arrive through a door
+the reranker never guarded, and inventing a second rerank call for them would cost an upstream
+the brief forbade.
+
+The index lives in **gateway state** (`LEXICAL_INDEX_PATH`, default
+`state/lexical_index.sqlite3`, same neighbourhood as the rerank cache) and is built from
+LightRAG's `kv_store_text_chunks.json` read **read-only** through the new `./lightrag_store`
+`:ro` mount on `gateway-api`/`ingest-worker`. Chunk ids stay LightRAG's (`chunk-<md5>`), which
+is what makes fusion id-exact; where the dense side carries no id, a whitespace-normalised
+content hash is the meeting point — a chunk cannot occupy two pool slots under both identities.
+The ingest worker rebuilds it when a row reaches `ingested` (a re-index ends the same way, and
+the full rescan also heals deletions made outside the worker); `scripts/rebuild_lexical_index.py`
+and `POST /lexical/rebuild` are the operator's levers, and every report is counts — chunks,
+documents, tokens — never text. Builds are atomic (temp file + `os.replace`), so the gateway can
+read the index while the worker rebuilds it, across the two containers.
+
+Fail-open is the load-bearing rule: index missing, SQL error, `/query/data` rejected or
+textless, an empty BM25 list, an empty or declining generation — each falls back to exactly
+today's `/query/stream` request and logs one enum in `lexical_fallback` (12 reasons, fixed
+vocabulary). A declining (`not enough information`) answer does NOT become the user's answer:
+the lexical pool is chunks-only, so a refusal there proves less than a refusal from the full
+path, and the full path gets the question. Two reasons belong to the caller, not the leg:
+`keyword_outage` (the 2026-12-15 outage handling owns that request, visible-failure and all)
+and `company_scoping_active` (`COMPANY_FROM_QUESTION` has its own attribution rules; the
+lexical leg stands down rather than improvise a third path).
+
+Observability: every bridge line now carries `lexical_enabled`, `lexical_candidates`,
+`fused_pool_size`, `lexical_only_chunks` (the pool entries the dense side did not have — the
+leg's actual contribution) and `lexical_fallback`; a lexical answer logs `status="lexical_pass"`.
+Counts and one enum only — no chunk text, no chunk ids, no query text. Docs: the flag block,
+the rebuild commands and how to read the counts are in `05-known-good-config.md` ("The lexical
+(BM25) retrieval leg").
+
+Suite: `1971 passed, 2 skipped, 2 warnings, 346 subtests passed` (base 1923 / 2 / 346; 48 new).
+The new coverage is `tests/test_lexical_index.py` (build/counts, stemming and diacritics,
+skip-malformed, corrupt-index and missing-index reasons, refresh-after-reingest replaces old
+chunk ids, FTS-syntax-in-the-query cannot break it), `tests/test_lexical_fusion.py` (RRF
+arithmetic by hand including both tie shapes, cap and `dropped_by_cap`, id-vs-content-hash
+identity, the chunks/references one-pool rule, the context cap's prefix rule), and
+`tests/test_lexical_bridge.py` (flag-off byte-identity of the stream call, the fused pass
+end-to-end incl. citation sink and payloads, every fallback reason driving today's path
+unchanged, the keyword-outage and company-scoping handbacks, and the log line carrying counts
+with no chunk text).

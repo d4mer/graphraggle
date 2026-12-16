@@ -523,6 +523,62 @@ RERANK_TIMEOUT=180                             # always the LARGER of the two ti
 MIN_RERANK_SCORE=0.0                           # not optional; the runbook says why
 ```
 
+## The lexical (BM25) retrieval leg (GRAG-104) — shipped dark, default OFF
+
+**What it is.** A second candidate source for the Ollama bridge. The stable misses in the
+2026-12 bridge baseline (82/100) were lost at *candidate generation*: the evidence chunk never
+enters the pool, so widening context flips nothing (Hermes measured both). The lever is a BM25
+list — SQLite FTS5 (`porter unicode61`) over LightRAG's own text chunks — fused with the dense
+pool by Reciprocal Rank Fusion (rank-based, `LEXICAL_RRF_K=60`), pool capped at
+`BRIDGE_CHUNK_TOP_K`. Offline it flipped 9 of 18 stable misses with zero regressions
+(82 → 91/100 upper bound; probes were authored from source text, so treat 91 as an upper
+bound — a paraphrase run decides rollout). Design, code: `app/lexical.py`, `app/api.py`
+(`answer_ollama_bridge_direct`), tests `tests/test_lexical_{index,fusion,bridge}.py`.
+
+**Shape when on.** The bridge retrieves twice-in-one: `POST /query/data` (retrieval-only, no
+LLM) for the dense list + the BM25 index for the lexical list, then ONE generation with
+`mode: bypass` and a grounded prompt (same pattern as the company-scoped pass). Net LLM calls:
+one, like today. The BM25 query is the user/rewritten wording only — never the LLM keywords.
+The rerank gate is untouched: LightRAG reranks its own pool inside LightRAG; BM25 chunks enter
+by BM25 rank and are not reranked. Citations are the files of the chunks actually put in the
+prompt. With `COMPANY_FROM_QUESTION=true`, or while the keyword step is in an outage, the
+lexical leg stands down and the request takes the shipped path.
+
+**Fail-safe.** Any lexical failure falls back to today's `/query/stream` path and only changes
+the log reason: `index_missing`, `lexical_query_failed`, `no_lexical_candidates`,
+`dense_retrieval_failed`, `dense_no_chunks`, `fusion_empty`, `context_empty`,
+`generation_failed`, `generation_empty`, `generation_declined`, `keyword_outage`,
+`company_scoping_active`. A request never fails because of this leg.
+
+**Settings** (all default-off/default-value; `BRIDGE_LEXICAL_ENABLED` is the only switch):
+
+```bash
+BRIDGE_LEXICAL_ENABLED=false   # the whole feature; rollback = set it back to false
+LEXICAL_RRF_K=60               # RRF constant; 60 is the canonical value and what was measured
+LEXICAL_TOP_N=40               # BM25 depth before fusion (pool cap still bounds what enters)
+LEXICAL_INDEX_PATH=state/lexical_index.sqlite3   # gateway-owned state, never LightRAG's dir
+LEXICAL_CHUNKS_DIR=lightrag_store                # READ-ONLY source: kv_store_text_chunks.json
+```
+
+`compose.yml` mounts `./lightrag_store` into `gateway-api` and `ingest-worker` **read-only**
+for this; the index itself is written into `./state`. The ingest worker rebuilds the index
+automatically when a document reaches `ingested` (a re-index ends the same way; the full
+rescan also heals drift). Manual rebuild and inspection:
+
+```bash
+python scripts/rebuild_lexical_index.py                      # counts only, atomic, safe live
+curl -H "Authorization: Bearer <RAG_API_KEY>" http://<gateway>:8020/lexical/status
+# POST /lexical/rebuild does the same as the script over the API.
+```
+
+**Reading the bridge log line** (counts only, on every line): `lexical_enabled` (the flag),
+`lexical_candidates` (BM25 list size), `fused_pool_size` (pool after RRF and the cap),
+`lexical_only_chunks` (pool entries the dense list did not contain — the leg's actual
+contribution), `lexical_fallback` (null when the pass answered; otherwise one reason from the
+list above). A successful lexical answer carries `status="lexical_pass"`. If
+`lexical_only_chunks` is 0 on most rows the leg adds nothing and can go back off; Hermes'
+offline run is the reference for what "adding" looks like (9 flips).
+
 ## oMLX Behaviour Notes (measured 2026-10-09)
 
 1. The `tps` oMLX reports for **non-streaming** requests includes prefill, so it is
