@@ -93,6 +93,11 @@ services:
         - ./processed_docs:/app/processed_docs
         - ./logs:/app/logs
         - ./state:/app/state
+        # GRAG-104 lexical leg (BRIDGE_LEXICAL_ENABLED, off by default): the gateway reads
+        # LightRAG's chunk store to build its own BM25 index, READ-ONLY, and writes the index
+        # into ./state (mounted above) — never into this directory. Harmless when the feature
+        # is off; it is what lets an operator turn it on without recreating the container.
+        - ./lightrag_store:/app/lightrag_store:ro
       ports:
         - "8020:8000"
       depends_on:
@@ -120,6 +125,9 @@ services:
         - ./processed_docs:/app/processed_docs
         - ./logs:/app/logs
         - ./state:/app/state
+        # GRAG-104: the worker rebuilds the lexical (BM25) index when a document reaches
+        # `ingested`, and reads the chunk store for it — READ-ONLY, same rule as gateway-api.
+        - ./lightrag_store:/app/lightrag_store:ro
       depends_on:
         - lightrag-server
       restart: unless-stopped

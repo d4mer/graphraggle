@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -72,6 +73,7 @@ from .openai_bridge import (
     sse_event,
 )
 from .rewrite import RewriteResult, rewrite_query
+from . import lexical as lexical_leg
 from .rerank import rerank_citations, truncate_citations
 from .rerank_gate import GateSettings, RerankGate
 from .company_scope import detect_companies, parse_alias_map, validate_aliases
@@ -484,6 +486,19 @@ def _keyword_infra_failure(kw: Any) -> bool:
             and is_infrastructure_failure(getattr(kw, "failure_reasons", [])))
 
 
+def _lexical_log_fields(outcome: Any) -> dict[str, Any]:
+    """GRAG-104 lexical-leg observability for the bridge log line: counts and one enum only.
+
+    With the flag off this returns the all-defaults block (lexical_enabled=false), so every
+    bridge line carries the fields and a run can tell "flag off" from "flag on, fell back"
+    without any new logging shape. Chunk text, chunk ids and query text are never logged.
+    """
+    fields = lexical_leg.default_fields()
+    if outcome is not None:
+        fields.update(getattr(outcome, "fields", {}) or {})
+    return fields
+
+
 def _rewrite_log_fields(rw: Any, rw_step_ms: int) -> dict[str, Any]:
     """Rewrite-step observability for the bridge log line (GRAG-41).
 
@@ -667,6 +682,48 @@ async def answer_ollama_bridge_direct(payload: dict[str, Any], request_id: str |
                 return answer
 
     empty_retries_used = 0
+
+    # ── GRAG-104: the lexical (BM25) leg, OFF by default ─────────────────────
+    # With BRIDGE_LEXICAL_ENABLED on, the question gets a second candidate source before
+    # generation: BM25 over the gateway's FTS5 index of LightRAG's own chunks, fused by RRF
+    # with the dense pool from the retrieval-only /query/data, answered by the gateway's
+    # existing bypass-generation pattern. One generation either way — the streamed call below
+    # is REPLACED, never doubled. Any failure in that leg is a logged fallback: the request
+    # then continues on exactly the path it was on a second ago. The two skip reasons the
+    # caller owns: a keyword-step outage belongs to the 2026-12-15 outage handling below, and
+    # a company-scoped request belongs to the scoping rules; neither gets a third path here.
+    lex_outcome = None
+    if settings.bridge_lexical_enabled:
+        if _keyword_infra_failure(kw):
+            lex_outcome = lexical_leg.LexicalOutcome(
+                fields={**lexical_leg.default_fields(True), "lexical_fallback": "keyword_outage"})
+        elif settings.company_from_question:
+            lex_outcome = lexical_leg.LexicalOutcome(
+                fields={**lexical_leg.default_fields(True),
+                        "lexical_fallback": "company_scoping_active"})
+        else:
+            lex_outcome = await lexical_leg.run_lexical_pass(
+                retrieval_query, bridge_payload, client, weak_markers=WEAK_ANSWER_MARKERS)
+        lex_log = _lexical_log_fields(lex_outcome)
+        if lex_outcome.answer:
+            citations = lex_outcome.citations
+            if citation_sink is not None:
+                # The citations exactly as the Sources block sees them, for the OpenAI door's
+                # annotations — same contract as the normal path's sink.
+                citation_sink.extend(citations)
+            answer = lex_outcome.answer
+            if settings.bridge_sources_enabled:
+                answer += build_sources_block(citations)
+            _safe_emit_bridge(
+                log_fields, status="lexical_pass", answer_chars_raw=len(lex_outcome.answer),
+                reasoning_chars_removed=0, answer_chars_final=len(answer),
+                answer_words_final=len(answer.split()), reference_count=len(citations),
+                canned_failure=False, empty_retries_used=0,
+                **kw_log, **rw_log, **lex_log)
+            return answer
+    else:
+        lex_log = _lexical_log_fields(None)
+
     try:
         resp = await client.proxy(
             "POST",
@@ -682,7 +739,7 @@ async def answer_ollama_bridge_direct(payload: dict[str, Any], request_id: str |
         # A raised request is never retried - only a 200 with no answer text.
         _safe_emit_bridge(log_fields, exception=exc, empty_retries_used=empty_retries_used,
                           llm_unavailable=True, failure_stage="answer",
-                          **kw_log, **rw_log)
+                          **kw_log, **rw_log, **lex_log)
         return ANSWER_SERVICE_UNAVAILABLE_MESSAGE
     raw_text, stripped = extract_stream_response_parts(resp.content)
     # oMLX on the production host sometimes ends the answer stream early:
@@ -753,6 +810,7 @@ async def answer_ollama_bridge_direct(payload: dict[str, Any], request_id: str |
             empty_retries_used=empty_retries_used,
             **kw_log,
             **rw_log,
+            **lex_log,
         )
         return answer
     canned = is_canned_failure(stripped)
@@ -806,6 +864,7 @@ async def answer_ollama_bridge_direct(payload: dict[str, Any], request_id: str |
         empty_retries_used=empty_retries_used,
         **kw_log,
         **rw_log,
+        **lex_log,
     )
     return answer
 
@@ -2247,6 +2306,32 @@ async def reindex(req: ReindexRequest):
             "blocked_documents": blocked,
         }
     )
+
+
+@app.post("/lexical/rebuild", response_model=Envelope, dependencies=[Depends(require_bearer)])
+async def lexical_rebuild():
+    """GRAG-104: rebuild the gateway's lexical (BM25) index from LightRAG's chunk store.
+
+    The report is counts only — chunks, documents, tokens, when it was rebuilt, how fresh the
+    source file is — never chunk text. The rebuild is atomic (a sibling file, then rename), so
+    this is safe to run while queries are in flight. Reads the LightRAG directory read-only by
+    configuration (LEXICAL_CHUNKS_DIR); nothing here writes to it.
+    """
+    try:
+        summary = await asyncio.to_thread(lexical_leg.rebuild_index)
+    except lexical_leg.LexicalError as exc:
+        raise HTTPException(status_code=503, detail=exc.reason)
+    return ok({"lexical": summary})
+
+
+@app.get("/lexical/status", response_model=Envelope, dependencies=[Depends(require_bearer)])
+async def lexical_status():
+    """Index counts and source freshness (or null when nothing is built yet). Counts only."""
+    try:
+        summary = await asyncio.to_thread(lexical_leg.index_summary)
+    except Exception as exc:  # a corrupt index must answer, not 500 the operator
+        return ok({"lexical": None, "lexical_error": type(exc).__name__})
+    return ok({"lexical": summary})
 
 
 @app.get("/api/version")

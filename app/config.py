@@ -344,6 +344,32 @@ class Settings(BaseSettings):
     rerank_cache_max_rows: int = Field(default=20000, alias="RERANK_CACHE_MAX_ROWS")
     rerank_cache_ttl_days: int = Field(default=30, alias="RERANK_CACHE_TTL_DAYS")
 
+    # ── GRAG-104: the lexical (BM25) retrieval leg ──────────────────────
+    # Everything below is OFF by default, and with BRIDGE_LEXICAL_ENABLED=false nothing in
+    # this block runs: no index read, no fusion, no prompt change — the bridge is
+    # byte-for-byte what it is today. The offline measurement that justifies the feature
+    # (Hermes, scratch/bm25-offline/VERDICT.md, 2026-12-16): RRF over the bridge pool and a
+    # BM25 list flipped 9 of 18 stable misses with zero regressions (82 -> 91/100 upper
+    # bound). Deploy is a later operator GO; rollback is this flag back to false.
+    bridge_lexical_enabled: bool = Field(default=False, alias="BRIDGE_LEXICAL_ENABLED")
+    # Reciprocal Rank Fusion constant. 60 is the canonical RRF K (the value the original
+    # paper's results are insensitive around); rank-based on purpose — the two score scales
+    # are not comparable, the two orders are.
+    lexical_rrf_k: int = Field(default=60, alias="LEXICAL_RRF_K")
+    # How deep the BM25 list goes before fusion. 40 is what Hermes measured hit@40 on; the
+    # fused pool is capped at BRIDGE_CHUNK_TOP_K anyway, so this only bounds how far down a
+    # lexical candidate can be found and still enter the pool.
+    lexical_top_n: int = Field(default=40, alias="LEXICAL_TOP_N")
+    # The gateway-owned FTS5 index (like the rerank cache: our state, never LightRAG's
+    # directory). The ingest worker rebuilds it; the gateway reads it on the query path.
+    lexical_index_path: str = Field(default="state/lexical_index.sqlite3",
+                                    alias="LEXICAL_INDEX_PATH")
+    # The directory holding LightRAG's `kv_store_text_chunks.json` — the chunk store read
+    # READ-ONLY to build the index (in the container this is the read-only `lightrag_store`
+    # mount). Pointing this at a writable LightRAG directory is a configuration error the
+    # gateway cannot prevent, so do not create one: mount it :ro.
+    lexical_chunks_dir: str = Field(default="lightrag_store", alias="LEXICAL_CHUNKS_DIR")
+
     multi_query_enabled: bool = Field(default=False, alias="MULTI_QUERY_ENABLED")
     multi_query_long_query_words: int = Field(default=20, alias="MULTI_QUERY_LONG_QUERY_WORDS")
     multi_query_rewrite_count: int = Field(default=2, alias="MULTI_QUERY_REWRITE_COUNT")

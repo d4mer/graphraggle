@@ -252,6 +252,11 @@ def emit_bridge_log(
     rewrite_len_ratio: Optional[float] = None,
     rewrite_changed: bool = False,
     empty_retries_used: int = 0,
+    lexical_enabled: bool = False,
+    lexical_candidates: int = 0,
+    fused_pool_size: int = 0,
+    lexical_only_chunks: int = 0,
+    lexical_fallback: Optional[str] = None,
 ) -> None:
     """Finish and write a bridge log line. Swallows all logging errors."""
     try:
@@ -310,6 +315,16 @@ def emit_bridge_log(
                 # Count only: the retried request body and the empty stream
                 # content are never logged.
                 "empty_retries_used": int(empty_retries_used),
+                # GRAG-104 lexical leg: counts and one fallback-reason enum only. With
+                # BRIDGE_LEXICAL_ENABLED off these read as an all-zero block; a run tells
+                # "flag off" (lexical_enabled false) from "flag on, fell back"
+                # (lexical_enabled true + lexical_fallback set) without ever logging chunk
+                # text, chunk ids or query text.
+                "lexical_enabled": bool(lexical_enabled),
+                "lexical_candidates": int(lexical_candidates),
+                "fused_pool_size": int(fused_pool_size),
+                "lexical_only_chunks": int(lexical_only_chunks),
+                "lexical_fallback": lexical_fallback,
             }
         )
         _emit(line)
