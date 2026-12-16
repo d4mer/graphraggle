@@ -168,9 +168,32 @@ with only the `plane` entry (launcher `/home/maverick/.config/plane/run.sh`, key
 in the same boat (it lives only in `~/.pi/agent/mcp.json`, with its token inline — I did not copy
 it). A server added while a session runs needs `/reload` in that pane or a restart; I cannot type a
 slash command into my own prompt, so after a restart check `/mcp` (or that `mcp__plane__*` tools are
-in the tool list) before claiming Plane works. No Plane write had happened as of this commit. The
-row asking the lead to choose reload-vs-restart and decide the other seats:
-`qitem-20261215211309-d897705b60b5b8ff` (body: `/home/maverick/work/patches/plane-mcp/row-body.md`).
+in the tool list) before claiming Plane works.
+
+**Lead's decisions (2026-12-16 03:24Z).** ops-runner got the same per-seat `mcp.json` (lead did it);
+**Saturn seats are not ours — leave them**; **Prism for pi seats is not needed — do not copy its
+token** anywhere.
+
+**Two harness facts I proved the hard way — do not re-derive.**
+* A pi seat **cannot be `/reload`ed by `rig send`**. Anything sent to a seat pane arrives as a prompt
+  message to the occupant (mine literally arrived as "From: orch-lead@graphraggle … /reload"), so it
+  never reaches pi's input line and the slash command never runs. I also cannot type into my own
+  prompt. What works: the operator typing `/reload` while physically at the pane, or a seat
+  **handover/rebuild** (`rig handover dev-worker@graphraggle --source rebuild --reason "load plane
+  MCP (seat-local mcp.json added 2026-12-15)"`) — the route the lead used for ops-runner.
+* Evidence a pi session has no MCP loaded: **`mcp.log` is absent** from the seat's agent dir (pi
+  writes it on connect) and the tool set is only `read/bash/edit/write`. Never claim Plane from
+  `pi mcp list` alone — that proves the *server* works, not that this session has the tools.
+* `rig queue resolve` (unparking a row blocked on `external:` / `fold:` / `auth:` or a human seat)
+  needs the daemon's **operator bearer token** and refuses a seat without it
+  (`"what_failed": "missing Authorization header"`). So a row I park on a typed gate can only be
+  resolved by the lead/operator — park knowingly and say so in the note. My parked ask row
+  `qitem-20261215211309-d897705b60b5b8ff` (blocked on `external:orch-lead-interactive-prompt`, 45m
+  wake armed) is theirs to resolve.
+
+No Plane write had happened as of this commit. The row asking the lead to choose reload-vs-restart
+and decide the other seats: `qitem-20261215211309-d897705b60b5b8ff` (body:
+`/home/maverick/work/patches/plane-mcp/row-body.md`).
 
 ## Rules I keep
 
