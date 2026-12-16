@@ -2257,3 +2257,50 @@ streamed path (document notes only, no invented positions, no state lookup when 
 unattributed path gets nothing). Suite: `2105 passed, 2 skipped, 2 warnings,
 346 subtests passed` (was 2091 / 2 / 346). Docs/06 updated with the note vocabulary and
 the honesty rules. Flag stays OFF; nothing deployed.
+
+## 2026-12-16 — the lexical leg can actually generate now: direct LLM route, char cap, KG context, v2 decline (GRAG-106)
+
+Hermes' phase-2 verdict on real data: retrieval gain real (81 -> 93, zero regressions),
+answers equal-or-better with zero fabricated specifics — but **every** lexical generation
+422'd (context built to the 64000-TOKEN budget; LightRAG's `/query` request model caps
+`query` at 65536 CHARACTERS) and silently fell back, and with the cap respected 16 of 38
+generations declined (10 with the evidence trimmed out, 6 with it IN context). All fixed
+inside `BRIDGE_LEXICAL_ENABLED` (still default off; nothing deployed):
+
+- **Direct generation** (`app/lexical.py`): the gateway generates the answer with ONE
+  OpenAI-compatible chat call to the profile's own answer LLM (`LLM_BINDING_HOST`/
+  `LLM_MODEL`/`LLM_BINDING_API_KEY`, `LEXICAL_LLM_*` overrides — the exact layering of the
+  keyword/rewrite steps, so fallback and sigma profiles need no new config), bypassing
+  LightRAG's request cap without touching the image. Endpoint unresolved -> the
+  generation stays LightRAG-routed (below). One generation per question still: retries
+  only after a transport failure of that same call (`LEXICAL_LLM_RETRIES`/`_RETRY_WAIT`),
+  an empty completion is never retried (`generation_empty`); transport exhaustion maps to
+  the existing `generation_failed` enum via a sentinel.
+- **Char cap on the routed path**: `LEXICAL_MAX_CONTEXT_CHARS` (60000) bounds the FULL
+  prompt — overhead is measured exactly (the template interpolates the context once), and
+  `build_lexical_context` gained `max_chars` with STRICT tail trimming: the first block
+  that does not fit stops the walk, so top-ranked evidence is never dropped for a smaller
+  tail neighbour. A 20 x ~13k-char pool now builds a <=60k-char request, not a 422.
+- **KG context**: `kg_context_section` reads the `entities`/`relationships` the SAME
+  `/query/data` response already carried (previously discarded) into a labelled,
+  line-whole, `LEXICAL_KG_MAX_CHARS`-capped prompt section
+  (`LEXICAL_INCLUDE_KG_CONTEXT`, default on — the streamed mix path always had this
+  context; the bypass prompt did not, which is the plausible cause of the 6 in-context
+  declines).
+- **Decline threshold**: `LEXICAL_PROMPT_VERSION` (default `v2`, logged): v2 answers
+  whenever the material or graph says anything relevant and names precisely what is
+  missing; the shared refusal sentence survives for genuinely irrelevant context and still
+  hands the question to the streamed path. `v1` (the original wording) selectable for A/B.
+  Rule 1/3 grounding extended over the KG section — identifiers must appear in the
+  material or the graph. IMG-09's image rule untouched.
+- **Log fields** (counts/enums/version only): `lexical_generation_route`,
+  `lexical_context_chunks_used`, `lexical_context_trimmed`, `lexical_prompt_version` added
+  to `default_fields`/`emit_bridge_log`; the five GRAG-104 fields unchanged.
+
+14 tests in `tests/test_lexical_generation.py` (budget units, tail-trim order, the
+20 x 13k fixture proving no 422-sized request, direct call shape/no-/query, retry-only-
+after-transport, no-empty-retry, decline fallback under v2, KG present/absent/capped,
+version logged, all-default log block). Full suite: `2119 passed, 2 skipped, 2 warnings,
+346 subtests passed` (was 2105 / 2 / 346). Docs/05 updated (knobs + generation note + log
+fields). Flag stays OFF. Neighbour named, not touched: `app/scoped_pass.py` generation
+goes through the same `/query` with the same latent char exposure.

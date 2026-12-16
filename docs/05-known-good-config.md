@@ -560,6 +560,19 @@ LEXICAL_TOP_N=40               # BM25 depth before fusion (pool cap still bounds
 LEXICAL_INDEX_PATH=state/lexical_index.sqlite3   # gateway-owned state, never LightRAG's dir
 LEXICAL_CHUNKS_DIR=lightrag_store                # READ-ONLY source: kv_store_text_chunks.json
 LEXICAL_STEMMER=none             # none (default) or porter — see the stemmer note below
+# ── generation (GRAG-106) — see the generation note below ──
+LEXICAL_MAX_CONTEXT_CHARS=60000  # hard char cap on a LightRAG-routed generation prompt
+LEXICAL_INCLUDE_KG_CONTEXT=true  # send the /query/data graph half with the chunks
+LEXICAL_KG_MAX_CHARS=8000        # cap on that section (whole lines, never halves)
+LEXICAL_LLM_BASE_URL=            # unset = the profile's LLM_BINDING_HOST (recommended)
+LEXICAL_LLM_MODEL=               # unset = LLM_MODEL
+LEXICAL_LLM_API_KEY=             # unset = LLM_BINDING_API_KEY
+LEXICAL_LLM_TIMEOUT=300          # per attempt; LEXICAL_LLM_RETRIES after transport failure
+LEXICAL_LLM_RETRIES=1
+LEXICAL_LLM_RETRY_WAIT=10
+LEXICAL_MAX_TOKENS=4096          # completion cap for the direct call
+LEXICAL_NO_THINK=false
+LEXICAL_PROMPT_VERSION=v2        # v1 = original wording, v2 = softened decline (logged)
 ```
 
 **Stemmer (`LEXICAL_STEMMER`, GRAG-105).** The FTS5 tokenizer is baked into the index at
@@ -573,6 +586,38 @@ leg does **not** guess — it falls back with reason `index_tokenizer_mismatch` 
 rebuild (`POST /lexical/rebuild` or the script). Indexes built before this setting existed
 are treated as `porter`, so after upgrading, switching to `none` takes effect on the next
 rebuild (the ingest worker rebuilds on the next ingested document anyway).
+
+**Generation (GRAG-106).** Hermes' phase-2 measurement on real data: the leg's retrieval
+wins reproduced (81 -> 93, zero regressions), but EVERY lexical generation was a 422 — the
+context was built to the 64000-TOKEN budget while LightRAG's `/query` request model caps the
+query string at 65536 CHARACTERS — so the feature silently fell back on every question. And
+with the cap respected (real chunks average ~13k chars) only 5–12 of 20 fused chunks fit and
+16 of 38 generations declined: 10 with the evidence trimmed out, 6 with the evidence IN the
+context (the chunks-only bypass prompt lacked the graph side the streamed path has). Three
+fixes, all inside the flag:
+
+1. **Direct generation.** The gateway generates the answer itself with one
+   OpenAI-compatible chat call to the profile's own answer LLM (`LLM_BINDING_HOST` /
+   `LLM_MODEL` / `LLM_BINDING_API_KEY`, per-step `LEXICAL_LLM_*` overrides — exactly the
+   layering the keyword and rewrite steps use), so there is no 65536-char request cap and
+   no LightRAG image change. Still exactly one generation per question; retries happen only
+   after a *transport* failure of that call, an empty completion is never retried. If no
+   endpoint resolves, the generation stays LightRAG-routed (see 2).
+2. **Budgets in the right unit.** The direct route builds context to
+   `BRIDGE_MAX_TOTAL_TOKENS` as before; a LightRAG-routed generation is additionally capped
+   in characters: the full prompt is built to stay within `LEXICAL_MAX_CONTEXT_CHARS`
+   (default 60000 — under the 65536 cap with margin), trimming WHOLE blocks from the TAIL
+   in strict fused-rank order, so the top-ranked evidence is never dropped to squeeze a
+   smaller tail neighbour in. A 422 from this leg is now structurally impossible.
+3. **KG context + softer decline.** `LEXICAL_INCLUDE_KG_CONTEXT` (default on) adds the
+   `entities`/`relationships` the `/query/data` response already returned beside the chunks
+   — the one context difference from the streamed mix path — as a bounded, clearly labelled
+   section (`LEXICAL_KG_MAX_CHARS`, whole lines). `LEXICAL_PROMPT_VERSION=v2` answers
+   whenever the material or the graph says anything relevant and names precisely what is
+   missing; it declines (via the shared refusal sentence, which still falls back to the
+   full streamed path) only when the context is irrelevant. `v1` keeps the original strict
+   wording for A/B. Grounding is not relaxed: identifiers must appear in the material or
+   the graph, and the image-text rule (IMG-09) is untouched.
 
 `compose.yml` mounts `./lightrag_store` into `gateway-api` and `ingest-worker` **read-only**
 for this; the index itself is written into `./state`. The ingest worker rebuilds the index
@@ -589,7 +634,11 @@ curl -H "Authorization: Bearer <RAG_API_KEY>" http://<gateway>:8020/lexical/stat
 `lexical_candidates` (BM25 list size), `fused_pool_size` (pool after RRF and the cap),
 `lexical_only_chunks` (pool entries the dense list did not contain — the leg's actual
 contribution), `lexical_fallback` (null when the pass answered; otherwise one reason from the
-list above). A successful lexical answer carries `status="lexical_pass"`. If
+list above), and since GRAG-106 `lexical_generation_route` (`direct`/`lightrag`),
+`lexical_context_chunks_used` / `lexical_context_trimmed` (what survived the budget — if
+`trimmed` is large on a direct-routed run, `BRIDGE_MAX_TOTAL_TOKENS` is the knob),
+`lexical_prompt_version` (which decline wording answered). A successful lexical answer
+carries `status="lexical_pass"`. If
 `lexical_only_chunks` is 0 on most rows the leg adds nothing and can go back off; Hermes'
 offline run is the reference for what "adding" looks like (9 flips).
 

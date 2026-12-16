@@ -257,6 +257,10 @@ def emit_bridge_log(
     fused_pool_size: int = 0,
     lexical_only_chunks: int = 0,
     lexical_fallback: Optional[str] = None,
+    lexical_generation_route: Optional[str] = None,
+    lexical_context_chunks_used: int = 0,
+    lexical_context_trimmed: int = 0,
+    lexical_prompt_version: Optional[str] = None,
     image_cited: int = 0,
 ) -> None:
     """Finish and write a bridge log line. Swallows all logging errors."""
@@ -327,6 +331,12 @@ def emit_bridge_log(
                 "fused_pool_size": int(fused_pool_size),
                 "lexical_only_chunks": int(lexical_only_chunks),
                 "lexical_fallback": lexical_fallback,
+                # GRAG-106: how the lexical generation was built and routed. Counts, enums
+                # and a version string only.
+                "lexical_generation_route": lexical_generation_route,
+                "lexical_context_chunks_used": int(lexical_context_chunks_used),
+                "lexical_context_trimmed": int(lexical_context_trimmed),
+                "lexical_prompt_version": lexical_prompt_version,
             }
         )
         _emit(line)
