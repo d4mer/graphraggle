@@ -449,7 +449,7 @@ class TestIngestedRowCanBeRejected(_RealStore):
         real_submit_file = worker.submit_file
 
         async def _spy_submit(candidate: Path, source_type: str, digest: str, *,
-                              retry_reason=None, read_path=None):
+                              retry_reason=None, read_path=None, **kwargs):
             # The row as it stands when submit_file starts, i.e. what its writes
             # (including the failure paths) will land on. `read_path` is where the bytes are
             # when they are not at `candidate` (a file already moved to the processed folder);

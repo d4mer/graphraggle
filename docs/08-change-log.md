@@ -2156,3 +2156,61 @@ reason in the enum, id shapes trusted/untrusted, no double-slotting in both orde
 id-merge across lists with differing text. No existing lexical test needed changing for the
 default flip (none of them depended on stemming). Flag stays OFF; nothing deployed.
 Suite: `2062 passed, 2 skipped, 2 warnings, 346 subtests passed` (was 2051 / 2 / 346).
+
+## 2026-12-16 — image text inserted at document position, flag-gated (GRAG-99 / IMG-08)
+
+`app/image_ingest.py` (new) splices the OCR text and (where it pays) the VLM description
+of every content image into the extracted document AT THE IMAGE'S POSITION: PDF blocks
+follow their page's text (page-wise extraction, IMG-04's join contract kept — with no
+blocks produced the text is byte-identical to `extract_pdf_text`), PPTX blocks sit inside
+their slide after the body and before `[Notes]`, DOCX blocks fire from an `image_hook`
+threaded through `extract_docx_text`/the stdlib reader at the collector's body-block index
+(heading-named `[Image under "…"]` when a heading precedes; table-cell images land AFTER
+the table's rows, never inside a cell), and a standalone `.png/.jpg/.jpeg/.tif/.tiff/.webp`
+file becomes a one-block document. Format: marker line, one line per OCR text line,
+`(image description, generated: …)`; a failed image is exactly `[Image …: not read]`;
+decoration contributes nothing; an image read fine but saying nothing is counted, not
+emitted (a bare marker is retrieval noise).
+
+`IMAGE_INGEST_ENABLED=false` (default): the runtime is never constructed, image files stay
+`unsupported_extension`, stored text byte-identical — pinned by tests at the seam
+(`_image_runtime` patched to raise) and by the unchanged 2062-test suite. With the flag
+on, the worker wires the shipped pieces (collector IMG-04 → OCR client IMG-06 → VLM client
+IMG-07, one shared result cache, sequential, one image at a time). VLM runs only when OCR
+returned fewer than `IMAGE_VLM_MIN_OCR_LINES` (12): text screenshots skip the GPU, charts
+and diagrams get described. `IMAGE_MAX_BLOCK_CHARS` (4000) caps one block with a
+`[truncated]` tail (counted); `RunBudget(IMAGE_MAX_IMAGES_PER_RUN=1000)` is one budget
+per worker scan shared across documents; over-budget images are counted and silent.
+
+Failure semantics follow the operator rule: per-image failures NEVER fail the document
+(marker + counters), but when the reader service answered NOTHING for any image of a
+document the row is written `failed / image_services / image_services_unreachable`,
+`failure_class=transient`, retryable — the document is not silently ingested text-only,
+and the existing retry path re-picks it when the service is back. Counters (counts only,
+never text) ride on every flagged row as `warnings_json.worker.image_ingest` (15 fields,
+`ImageStats.as_dict`).
+
+Two integration findings. (1) The structure chunker's running-furniture filter drops
+short repeated fragment lines — three pictures under one heading are three identical
+`[Image]` lines, and they vanished in an end-to-end run. Marker and description lines are
+now recognised as structure (`_IMAGE_MARKER_LINE`/`_IMAGE_DESCRIPTION_LINE` in
+`app/structure_chunker.py`) and are never furniture; no existing chunker test changed.
+(2) `app/validation.py` reading a *lazily imported* `settings` split brains with the
+worker's module-level binding after any `app.config` reload (test-order-dependent
+standalone rejections): validation now binds `settings` once at import, like worker.py.
+One existing test's spy signature grew `**kwargs` (`test_submit_file_never_writes_onto_an
+_ingested_row`); nothing else existing needed changing. `extract_docx_text`/
+`extract_pptx_text`/`extract_docx_payload` grew optional image params — `None` keeps the
+old path byte-identical, including for the fake-module tests.
+
+Tests (29 new): `tests/test_image_ingest.py` (22) on the IMG-03 fixtures — page/slide/
+body-index placement, byte-identity with silent reads, failure marker, service-down raise,
+partial-gap ingest, VLM threshold and failure, DOCX positions incl. table-cell-after-rows
+and heading naming, image-only DOCX becomes a document, PPTX before-notes placement,
+empty-read silence, truncation, shared run budget, corrupt-vs-limit skips, standalone one
+block, flag-following classification, counts-only stats. `tests/test_worker_image_submit.py`
+(7) end-to-end through `submit_file` with fake store/client/runtime — positioned blocks in
+the submitted payload with row counters, description line, image-only docx submitted, flag
+off never touches the runtime, service-down row retryable, standalone png one block,
+flag-off png rejected by validation. Suite: `2091 passed, 2 skipped, 2 warnings,
+346 subtests passed` (was 2062 / 2 / 346). Nothing deployed; flag stays OFF.

@@ -256,6 +256,13 @@ _HEADING_NUMBERED_DOTTED = re.compile(r"^\d{1,3}(?:\.\d{1,3})+(?:[.)][ \t]|[ \t]
 _HEADING_NUMBERED_BARE = re.compile(r"^\d{1,3}[.)][ \t]+\S")
 _HEADING_BARE_TITLE = re.compile(r"^\d{1,3}[.)][ \t]+[A-Z\u00c0-\u0178]")
 _PAGE_MARK = re.compile(r"^\s*(?:page[ \t]*\d+|\d{1,4}|[ivxlcdm]{1,5})\s*$", re.IGNORECASE)
+# IMG-08 (GRAG-99): the image blocks the worker inserts are STRUCTURE lines, never
+# furniture. Their markers repeat by design in image-heavy documents (three pictures
+# under one heading are three identical `[Image]` lines), and deleting one would
+# silently detach the OCR text under it from its position evidence.
+_IMAGE_MARKER_LINE = re.compile(
+    r'^\s*\[Image(?: (?:p\.\d+|slide \d+|under "[^"]*"))?(?:: not read)?\]\s*$')
+_IMAGE_DESCRIPTION_LINE = re.compile(r"^\s*\(image description, generated: .*\)\s*$")
 _BULLET = re.compile(r"^\s*(?:[-*\u2022\u00b7]|\(?\d{1,3}[.)])\s+\S")
 _TERMINAL = re.compile(r"[.!?\u2026]$")
 _CLAUSE = re.compile(r"[,;:\u2014\u2013]$")
@@ -659,6 +666,8 @@ def _furniture_candidate(line: str) -> bool:
     # saying the same thing twice (a slide dump, a repeated section title); deleting it
     # would delete a section path. Only a prose-ish fragment can be a running header.
     if _is_heading(stripped) or _BULLET.match(stripped):
+        return False
+    if _IMAGE_MARKER_LINE.match(stripped) or _IMAGE_DESCRIPTION_LINE.match(stripped):
         return False
     letters = sum(1 for ch in stripped if ch.isalpha())
     if letters == 0:

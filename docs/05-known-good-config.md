@@ -593,6 +593,67 @@ list above). A successful lexical answer carries `status="lexical_pass"`. If
 `lexical_only_chunks` is 0 on most rows the leg adds nothing and can go back off; Hermes'
 offline run is the reference for what "adding" looks like (9 flips).
 
+## Image ingestion: OCR + description text at document position (GRAG-99 / IMG-08) — shipped dark, default OFF
+
+`IMAGE_INGEST_ENABLED=false` (default). With it off nothing in `app/image_ingest.py`
+runs, image files stay `unsupported_extension`, and stored document text is
+byte-identical to before — that is pinned by tests, not by hope. With it on the worker
+runs, per document, the already-shipped pieces: the collector (IMG-04) finds images and
+their positions, the OCR client (IMG-06) reads them through its cache, the VLM client
+(IMG-07) describes the ones where OCR text is thin, and the block text is spliced into
+the extracted document **at the image's own position** so the structure chunker keeps an
+image's text with its neighbours and citations point at the right page or slide.
+
+The block format (stable — chunkers and future tooling key on it):
+
+    [Image p.3]                      PDF page       |  [Image slide 4]      PPTX slide
+    one line per OCR text line                       |  [Image] or           DOCX position
+    (image description, generated: ...)  only when a VLM description exists   (heading-named)
+
+Rules that decide what appears:
+
+* **Decoration produces nothing.** The collector's furniture verdict (running logos,
+  layout pictures) means no block, no marker.
+* **A failed image never fails the document.** It gets exactly
+  `[Image p.N: not read]` (same shape for slide/DOCX). Reader-service gaps
+  (unreachable/timeout/engine_error) get NO per-image marker — the truth there is
+  "we never asked", not "this image is unreadable".
+* **Answering nothing is a document-level failure, not a silent text-only ingest.**
+  If OCR failed at the service level for EVERY image of a document, the row is written
+  `failed / image_services / image_services_unreachable`, transient and retryable —
+  when the service is back the existing retry path picks it up.
+* **Read but silent produces no block.** An image whose OCR says nothing and gets no
+  description would contribute a bare marker — retrieval noise; it is counted, not
+  emitted.
+* **VLM where it pays**: a description runs only when OCR returned fewer than
+  `IMAGE_VLM_MIN_OCR_LINES` (default 12 — a text screenshot's description would just
+  restate it; charts and diagrams have few OCR lines and DO get the description).
+
+Settings (all env, worker): `IMAGE_INGEST_ENABLED` (false), `IMAGE_VLM_MIN_OCR_LINES`
+(12), `IMAGE_MAX_BLOCK_CHARS` (4000 — caps one block, tail cut with `[truncated]` and
+counted), `IMAGE_MAX_IMAGES_PER_RUN` (1000 — OCR'd images per worker scan across all
+documents; per-document bound stays `IMAGE_MAX_IMAGES_PER_DOC`). The clients keep their
+IMG-06/07 settings (`IMAGE_OCR_URL/_KEY_FILE`, `IMAGE_VLM_URL/_MODEL/_KEY_FILE` +
+fallbacks); results come from the shared `IMAGE_CACHE_PATH` cache, so re-ingestion after
+enabling the flag costs no OCR/VLM calls for images already read once.
+
+Counters, counts only, land on the row (`warnings_json.worker.image_ingest`):
+`found, decoration, collector_skipped, budget_skipped, read, ocr_cache_hits, failed,
+service_failures, vlm_runs, vlm_skipped, vlm_failures, number_drops, empty, truncated,
+blocks`. A run with `read` 0 and `service_failures` 0 means the documents had nothing
+worth inserting — the right answer for a text corpus.
+
+One chunker interaction was found and fixed while wiring this: the chunker's
+running-furniture filter drops short repeated fragment lines (that is how running
+headers go), and three pictures under one heading are three identical `[Image]` lines.
+`[Image …]` markers and `(image description, generated: …)` lines are now recognised as
+structure, like headings and bullets, and are never furniture.
+
+Enabling for real is an operator decision with a consequence to weigh: stored text
+changes, so documents must be re-ingested (delete + rescan) for image text to appear,
+and the OCR reader service (sigma, `services/image_reader/`) must be reachable from the
+worker container. Nothing is deployed dark here.
+
 ## oMLX Behaviour Notes (measured 2026-10-09)
 
 1. The `tps` oMLX reports for **non-streaming** requests includes prefill, so it is

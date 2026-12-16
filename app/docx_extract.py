@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Optional
 
 from .pptx_extract import cap_extracted_text, clean_extracted_text
 
@@ -140,7 +140,7 @@ def _xml_style(element: Any) -> str:
     return str(style.get(f"{_W}val") or "") if style is not None else ""
 
 
-def extract_docx_with_stdlib(path: Path) -> str:
+def extract_docx_with_stdlib(path: Path, image_hook: Optional[Callable] = None) -> str:
     """.docx text with no third-party library: a .docx is a ZIP of XML.
 
     This is the reason python-docx is a preference rather than a hard dependency: the route
@@ -167,13 +167,12 @@ def extract_docx_with_stdlib(path: Path) -> str:
                                error_code=DOCX_EXTRACT_FAILED) from exc
     body = root.find(f"{_W}body")
     out: list[str] = []
-    for child in (list(body) if body is not None else []):
+    for block_index, child in enumerate(list(body) if body is not None else []):
         if child.tag == f"{_W}p":
             text = _xml_run_text(child)
-            if not text:
-                continue
-            prefix = _heading_for_style(_xml_style(child))
-            out.append(f"{prefix} {text}".strip() if prefix else text)
+            if text:
+                prefix = _heading_for_style(_xml_style(child))
+                out.append(f"{prefix} {text}".strip() if prefix else text)
         elif child.tag == f"{_W}tbl":
             rows: list[str] = []
             for row in child.findall(f"{_W}tr"):
@@ -185,22 +184,34 @@ def extract_docx_with_stdlib(path: Path) -> str:
                 out.append("[Table]")
                 out.extend(rows)
                 out.append("")
+        if image_hook is not None:
+            # Every BODY child gets an index, empty or not — the image collector counts
+            # the same sequence (image_collect._docx_images), which is what lets an
+            # image-only paragraph (no text of its own) still receive its block here.
+            extra = image_hook(block_index, out)
+            if extra:
+                out.extend(extra)
     return "\n".join(out)
 
 
-def extract_docx_text(path: Path) -> str:
+def extract_docx_text(path: Path, image_hook: Optional[Callable] = None) -> str:
     """Document-order text of a .docx, tables kept as rows. Raises DocxExtractError.
 
     python-docx when it is installed (it normalises more Word quirks), the stdlib OOXML
     reader otherwise. Both produce the same shape: paragraphs in document order, tables as
     pipe-shaped rows with the header row first, heading styles as markdown headings.
+
+    ``image_hook(block_index, out_lines_so_far) -> list[str]`` (IMG-08, optional): called
+    after EVERY direct body child, indexed by its 0-based position among all body children
+    — the same sequence app/image_collect.py counted for section_index. With the hook
+    None (flag off) the emitted text is byte-identical to before.
     """
     try:
         import docx                                  # noqa: PLC0415 - optional dependency
         from docx.table import Table                 # noqa: PLC0415
         from docx.text.paragraph import Paragraph    # noqa: PLC0415
     except ImportError:
-        text = clean_extracted_text(extract_docx_with_stdlib(path))
+        text = clean_extracted_text(extract_docx_with_stdlib(path, image_hook))
         if not text:
             raise DocxExtractError("DOCX carries no text (image-only or empty document)",
                                    error_code=DOCX_EMPTY)
@@ -213,22 +224,49 @@ def extract_docx_text(path: Path) -> str:
                                error_code=DOCX_EXTRACT_FAILED) from exc
 
     out: list[str] = []
-    for block in _iter_blocks(document, Paragraph, Table):
-        if isinstance(block, Table):
-            rows = table_to_rows(block)
-            if rows:
-                out.append("[Table]")
-                out.extend(rows)
-                out.append("")
-            continue
-        prefix = _heading_prefix(block)
-        try:
-            text = str(block.text or "").strip()
-        except Exception:
-            continue
-        if not text:
-            continue
-        out.append(f"{prefix} {text}".strip() if prefix else text)
+    if image_hook is None:
+        for block in _iter_blocks(document, Paragraph, Table):
+            if isinstance(block, Table):
+                rows = table_to_rows(block)
+                if rows:
+                    out.append("[Table]")
+                    out.extend(rows)
+                    out.append("")
+                continue
+            prefix = _heading_prefix(block)
+            try:
+                text = str(block.text or "").strip()
+            except Exception:
+                continue
+            if not text:
+                continue
+            out.append(f"{prefix} {text}".strip() if prefix else text)
+    else:
+        # Enumerate the raw body children (not _iter_blocks): the image collector indexes
+        # ALL body children, so indices must line up even when a child is an empty
+        # paragraph or a sectPr — and an image-only paragraph must still get its hook.
+        body_element = getattr(getattr(document, "element", None), "body", None)
+        children = list(body_element) if body_element is not None else []
+        for block_index, child in enumerate(children):
+            tag = str(child.tag or "")
+            if tag.endswith("}tbl"):
+                rows = table_to_rows(Table(child, document))
+                if rows:
+                    out.append("[Table]")
+                    out.extend(rows)
+                    out.append("")
+            elif tag.endswith("}p"):
+                paragraph = Paragraph(child, document)
+                prefix = _heading_prefix(paragraph)
+                try:
+                    text = str(paragraph.text or "").strip()
+                except Exception:
+                    text = ""
+                if text:
+                    out.append(f"{prefix} {text}".strip() if prefix else text)
+            extra = image_hook(block_index, out)
+            if extra:
+                out.extend(extra)
     text = clean_extracted_text("\n".join(out))
     if not text:
         raise DocxExtractError("DOCX carries no text (image-only or empty document)",
@@ -236,7 +274,8 @@ def extract_docx_text(path: Path) -> str:
     return text
 
 
-def extract_docx_payload(path: Path, *, max_bytes: int = 0, max_chars: int = 0) -> str:
+def extract_docx_payload(path: Path, *, max_bytes: int = 0, max_chars: int = 0,
+                         image_hook: Optional[Callable] = None) -> str:
     """Byte-guard, extract, normalise and cap. Same shape as the PPTX route."""
     if max_bytes:
         size = path.stat().st_size
@@ -244,4 +283,5 @@ def extract_docx_payload(path: Path, *, max_bytes: int = 0, max_chars: int = 0) 
             raise DocxExtractError(
                 f"DOCX too large to extract: {size} bytes exceeds the configured limit",
                 error_code=DOCX_EXTRACT_FAILED)
-    return cap_extracted_text(extract_docx_text(path), int(max_chars) or None)
+    return cap_extracted_text(extract_docx_text(path, image_hook),
+                         int(max_chars) or None)
