@@ -257,6 +257,7 @@ def emit_bridge_log(
     fused_pool_size: int = 0,
     lexical_only_chunks: int = 0,
     lexical_fallback: Optional[str] = None,
+    image_cited: int = 0,
 ) -> None:
     """Finish and write a bridge log line. Swallows all logging errors."""
     try:
@@ -274,6 +275,7 @@ def emit_bridge_log(
                 "answer_chars_final": answer_chars_final,
                 "answer_words_final": answer_words_final,
                 "reference_count": reference_count,
+                "image_cited": image_cited,
                 "canned_failure": bool(canned_failure),
                 # Reasoning-only completion (G3 category 4): the raw stream had
                 # text but the stripped answer is empty. ``reasoning_only`` is

@@ -51,6 +51,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from . import image_citations
 from .citation_text import CITATION_TEXT_KEYS
 from .config import settings
 from .document_identity import citation_path
@@ -581,7 +582,15 @@ def build_lexical_context(items: Sequence[dict[str, Any]],
 # imported from app.scoped_pass at the top of this file.)
 
 
-def lexical_generation_prompt(question: str, context: str, history: str = "") -> str:
+IMAGE_MATERIAL_RULE = (
+    "6. Some material lines sit under an [Image ...] marker: that text was read from a "
+    "picture by an OCR/vision model and can contain invented specifics. When you use it, "
+    "say it comes from the image and name the marker's page or slide; never present it as "
+    "ordinary document text.\n")
+
+
+def lexical_generation_prompt(question: str, context: str, history: str = "",
+                              *, image_rule: str = "") -> str:
     """The grounded instruction for the bypass generation (same discipline as the scoped pass).
 
     ``mode: bypass`` sends the LLM only the text we hand it, so the "answer from the material
@@ -607,7 +616,8 @@ def lexical_generation_prompt(question: str, context: str, history: str = "") ->
         "Never cite a document that is not listed.\n"
         "5. If the material answers only part of the question, answer that part and then say "
         "which part is not in these excerpts.\n"
-        "\n"
+        + image_rule
+        + "\n"
         + (f"Earlier questions in this conversation. They say what the question refers to; they "
            f"are NOT evidence, and you must not answer from them:\n{history}\n" if history else "")
         + f"Question: {question}\n"
@@ -700,8 +710,12 @@ async def run_lexical_pass(question: str, bridge_payload: dict[str, Any], client
             return bail("context_empty")
 
         history_text, _history_count = history_block(bridge_payload)
+        image_rule = (IMAGE_MATERIAL_RULE
+                      if settings.image_citation_notes_enabled
+                      and image_citations.has_image_markers(context) else "")
         generation_payload: dict[str, Any] = {
-            "query": lexical_generation_prompt(question, context, history_text),
+            "query": lexical_generation_prompt(question, context, history_text,
+                                               image_rule=image_rule),
             "mode": "bypass",
             "include_references": False,
         }
@@ -723,12 +737,23 @@ async def run_lexical_pass(question: str, bridge_payload: dict[str, Any], client
 
         seen: set[str] = set()
         citations: list[dict[str, Any]] = []
+        annotate = bool(settings.image_citation_notes_enabled)
         for item in kept:
             path = item.get("file_path") or ""
             if not path or path in seen:
                 continue
             seen.add(path)
-            citations.append({"file_path": path})
+            citation: dict[str, Any] = {"file_path": path}
+            if annotate:
+                # Merge the image markers of EVERY kept chunk of this file, not just the
+                # first: the Sources block lists the file once, and the note must say
+                # what the reader may actually meet in the answer drawn from this file.
+                for same_path_item in kept:
+                    if same_path_item.get("file_path") != path:
+                        continue
+                    citation = image_citations.annotate_from_chunk(
+                        citation, same_path_item.get("content"))
+            citations.append(citation)
         outcome.answer = answer
         outcome.citations = citations
         return outcome

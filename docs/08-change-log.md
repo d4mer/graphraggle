@@ -2214,3 +2214,46 @@ the submitted payload with row counters, description line, image-only docx submi
 off never touches the runtime, service-down row retryable, standalone png one block,
 flag-off png rejected by validation. Suite: `2091 passed, 2 skipped, 2 warnings,
 346 subtests passed` (was 2062 / 2 / 346). Nothing deployed; flag stays OFF.
+
+## 2026-12-16 — citations say when text came from an image (GRAG-100 / IMG-09)
+
+`app/image_citations.py` (new, pure): parses the IMG-08 markers out of chunk text
+(`[Image p.N]` / `[Image slide N]` / `[Image]`; `[Image …: not read]` is deliberately not
+counted — it generated no text) and renders a fixed note vocabulary:
+` (image text p.3)`, ` (image text p.1, slide 2)`, ` (image text p.1, p.2, p.3 +2)`,
+` (image text)` for position-less markers, ` (contains text read from images)` for
+document-level evidence. `IMAGE_CITATION_NOTES_ENABLED=false` (default): no citation ever
+carries the field, every Sources block, door annotation and generation prompt is
+byte-identical (pinned by tests, including "the state row is not even looked up").
+
+Investigation first (full text on GRAG-100): the streamed bridge path's references carry
+ONLY file paths — `extract_stream_references` -> `citations = [{"file_path": …}]`, no
+chunk text, no positions — so there the honest form is the state row's IMG-08 counters
+(`warnings_json.worker.image_ingest`, `read > 0`) as a document-level note via an
+exact-path `get_documents_by_paths` join; an unattributed path gets no note, and document
+notes never carry page numbers. Where the gateway DOES hold the chunk text — the lexical
+leg (fusion items carry `content`, previously thrown away when building citations) and
+the company-scoped retrieval pass — the strong annotation parses the real positions.
+`include_chunk_content: true` on the production stream would change every upstream
+request and depends on LightRAG's stream honouring it: named, not done.
+
+Wiring: `build_sources_block` renders the note whenever a citation carries `image_source`
+(the builder needs no flag knowledge — the field's existence IS the flag); lexical
+citations merge the markers of EVERY kept chunk of the file (Sources lists a file once);
+the lexical generation prompt gains a sixth rule (image text may contain invented
+specifics — attribute it by marker position) only when the material actually carries
+markers; door `citation_entries` gain `image_note` (key present only when evidence
+exists — flag-off entries byte-identical, one existing pinned test unchanged) and the
+`url_citation` title inherits the note (and with it the synthetic URL — documented);
+the bridge log line gained `image_cited` (count only). `emit_bridge_log` gained the
+matching parameter.
+
+Tests (14 new, `tests/test_image_citations.py`): parser (positions, dedupe, failed-marker
+exclusion, merge), note vocabulary verbatim, Sources rendering with/without the field,
+door entries/annotations flag-off byte-identity, lexical leg end-to-end through the real
+FTS rig (citation carries p.3, Sources line says `(image text p.3)`, prompt rule present
+with markers and absent without, flag off: no field, no note, no rule, `image_cited` 0),
+streamed path (document notes only, no invented positions, no state lookup when flag off,
+unattributed path gets nothing). Suite: `2105 passed, 2 skipped, 2 warnings,
+346 subtests passed` (was 2091 / 2 / 346). Docs/06 updated with the note vocabulary and
+the honesty rules. Flag stays OFF; nothing deployed.
