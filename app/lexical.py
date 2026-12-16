@@ -40,6 +40,7 @@ attribution path.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -50,6 +51,8 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Optional, Sequence
+
+import httpx
 
 from . import image_citations
 from .citation_text import CITATION_TEXT_KEYS
@@ -545,7 +548,9 @@ def rrf_fuse(dense: Sequence[dict[str, Any]], hits: Sequence[LexicalHit],
 # ── context + prompt ─────────────────────────────────────────────────────────
 
 def build_lexical_context(items: Sequence[dict[str, Any]],
-                          budget_tokens: int) -> tuple[str, list[dict[str, Any]], int]:
+                          budget_tokens: int,
+                          max_chars: Optional[int] = None,
+                          ) -> tuple[str, list[dict[str, Any]], int]:
     """Concatenate fused chunks under the bridge's own token budget, whole chunks only.
 
     Same discipline as ``app/scoped_pass.py:build_scoped_context`` because the reason is the
@@ -555,24 +560,42 @@ def build_lexical_context(items: Sequence[dict[str, Any]],
     from nothing is the worse failure. The budget is the number the streamed path already ran
     with (BRIDGE_MAX_TOTAL_TOKENS), counted with the repo's conservative over-count — which
     errs small for prose and is exactly why including the first chunk anyway is safe here.
+
+    GRAG-106 adds the second unit: ``max_chars`` bounds the CONTEXT's characters too, because
+    a LightRAG-routed generation posts the prompt as ``/query.query`` and that request model
+    caps it at 65536 characters — a 422 there is a wasted attempt, not an error. Trimming is
+    strict tail order (GRAG-106 brief): the first block that does not fit stops the walk, and
+    everything after it is counted as trimmed — the top-ranked evidence is never dropped to
+    squeeze a smaller tail neighbour in. Empty chunks are skipped without stopping the walk
+    (they cost nothing and carry nothing).
     """
     parts: list[str] = []
     kept: list[dict[str, Any]] = []
     dropped = 0
     used = 0
+    used_chars = 0
+    stopped = False
     for item in items:
+        if stopped:
+            dropped += 1 if (item.get("content") or "").strip() else 0
+            continue
         text = item.get("content") or ""
         if not text.strip():
             dropped += 1
             continue
         block = f"Source: {item.get('file_path') or 'unknown'}\n{text}"
         cost = token_count(block)
-        if kept and used + cost > budget_tokens:
+        block_chars = len(block) + (2 if parts else 0)
+        if kept and (used + cost > budget_tokens
+                     or (max_chars is not None and used_chars + block_chars > max_chars)):
+            # Tail trim: this block and everything behind it is out.
+            stopped = True
             dropped += 1
             continue
         parts.append(block)
         kept.append(item)
         used += cost
+        used_chars += block_chars
     return "\n\n".join(parts), kept, dropped
 
 
@@ -590,7 +613,8 @@ IMAGE_MATERIAL_RULE = (
 
 
 def lexical_generation_prompt(question: str, context: str, history: str = "",
-                              *, image_rule: str = "") -> str:
+                              *, image_rule: str = "", kg_context: str = "",
+                              version: str = "v2") -> str:
     """The grounded instruction for the bypass generation (same discipline as the scoped pass).
 
     ``mode: bypass`` sends the LLM only the text we hand it, so the "answer from the material
@@ -598,20 +622,51 @@ def lexical_generation_prompt(question: str, context: str, history: str = "",
     The company-boundary rules are not copied here — this pass is not company-scoped (the
     bridge stands the lexical leg down when COMPANY_FROM_QUESTION is on) — but the refusal
     discipline, the no-invented-identifiers rule and the attribution rule are the whole point.
+
+    GRAG-106 versions the wording: ``v1`` is the GRAG-104 original, kept verbatim for A/B; it
+    refused unless the material stated the exact fact — and Hermes measured 16 of 38 real
+    generations declining with it, 6 of them WITH the evidence in context. ``v2`` (default)
+    answers whenever relevant evidence is present and names precisely what is missing; the
+    refusal survives only for a context with nothing relevant. Grounding is not relaxed:
+    rule 3 now also covers the knowledge-graph section, so identifiers must appear in the
+    material or the graph, never in the model's head. The version is a setting and is logged.
     """
-    return (
+    rules = (
         "You are answering from retrieved document excerpts, and from nothing else.\n"
         "The material below is the complete evidence available for this question.\n"
         "\n"
         "Rules:\n"
-        "1. Use only the text between MATERIAL START and MATERIAL END. Do not use outside "
+        "1. Use only the text between MATERIAL START and MATERIAL END"
+        + (" and the KNOWLEDGE GRAPH section" if kg_context else "")
+        + ". Do not use outside "
         "knowledge about the topic, the companies, or anything else.\n"
-        "2. First decide whether the material states the specific fact being asked about. If it "
-        "does not, reply with exactly this sentence and nothing else:\n"
-        f"   {REFUSAL_SENTENCE}\n"
-        "3. Do not guess, estimate, or supply a name, number, date, code or document title that "
-        "does not appear in the material. A plausible answer that is not in the material is a "
-        "wrong answer, and refusing costs less than inventing.\n"
+    )
+    if version == "v1":
+        rules += (
+            "2. First decide whether the material states the specific fact being asked about. If it "
+            "does not, reply with exactly this sentence and nothing else:\n"
+            f"   {REFUSAL_SENTENCE}\n"
+            "3. Do not guess, estimate, or supply a name, number, date, code or document title that "
+            "does not appear in the material. A plausible answer that is not in the material is a "
+            "wrong answer, and refusing costs less than inventing.\n"
+        )
+    else:
+        rules += (
+            "2. First decide whether the material or the graph says ANYTHING relevant to what is "
+            "asked. Only if nothing does, reply with exactly this sentence and nothing else:\n"
+            f"   {REFUSAL_SENTENCE}\n"
+            "   If they speak to the question but not to every detail of it, do NOT refuse: answer "
+            "what they state and name precisely which part they do not cover.\n"
+            "3. Do not guess, estimate, or supply a name, number, date, code or document title that "
+            "does not appear in the material or the graph. A plausible answer that is not in them is "
+            "a wrong answer, and refusing costs less than inventing.\n"
+        )
+    kg_block = (
+        "\nKnowledge graph retrieved for this question — supporting context for names and "
+        "links, not the primary evidence:\nKNOWLEDGE GRAPH START\n" + kg_context +
+        "\nKNOWLEDGE GRAPH END\n" if kg_context else "")
+    return (
+        rules +
         "4. Attribute every fact you state to one of the Source lines below, naming that file. "
         "Never cite a document that is not listed.\n"
         "5. If the material answers only part of the question, answer that part and then say "
@@ -621,7 +676,8 @@ def lexical_generation_prompt(question: str, context: str, history: str = "",
         + (f"Earlier questions in this conversation. They say what the question refers to; they "
            f"are NOT evidence, and you must not answer from them:\n{history}\n" if history else "")
         + f"Question: {question}\n"
-        "\n"
+        + kg_block
+        + "\n"
         "MATERIAL START\n"
         f"{context}\n"
         "MATERIAL END\n"
@@ -652,6 +708,13 @@ def default_fields(enabled: Optional[bool] = None) -> dict[str, Any]:
         "fused_pool_size": 0,
         "lexical_only_chunks": 0,
         "lexical_fallback": None,
+        # GRAG-106: generation-route observability. Which route answered (or tried), how much
+        # of the fused pool survived the budget, and which decline wording was in force.
+        # Counts, enums and a version string only — never chunk text, ids or query text.
+        "lexical_generation_route": None,
+        "lexical_context_chunks_used": 0,
+        "lexical_context_trimmed": 0,
+        "lexical_prompt_version": None,
     }
 
 
@@ -662,13 +725,142 @@ def _payload_without(bridge_payload: dict[str, Any]) -> dict[str, Any]:
                            "response_type")}
 
 
+# ── generation: direct to the answer LLM, or LightRAG-routed with a char cap ──
+
+def resolve_lexical_endpoint() -> tuple[str, str, str]:
+    """(base, model, key) for the gateway-side generation call.
+
+    Same layering as ``app/keywords.py:_resolve_endpoint``: per-step overrides, else the
+    profile's ``LLM_BINDING_HOST`` / ``LLM_MODEL`` / ``LLM_BINDING_API_KEY`` — the very
+    server LightRAG would have used, so there is no profile-specific code (the fallback and
+    sigma profiles are just those variables pointing elsewhere). Unresolved host or model
+    means no direct route: the generation stays LightRAG-routed, char-capped.
+    """
+    base = (settings.lexical_llm_base_url or settings.llm_binding_host or "").rstrip("/")
+    model = settings.lexical_llm_model or settings.llm_model or ""
+    key = settings.lexical_llm_api_key or settings.llm_binding_api_key or ""
+    return base, model, key
+
+
+async def _http_post_chat(body: dict, timeout: int) -> dict:
+    """One OpenAI-compatible chat call. Mirrors app/keywords.py exactly (headers, raise)."""
+    base, _model, key = resolve_lexical_endpoint()
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["x-api-key"] = key
+        headers["Authorization"] = "Bearer " + key
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(f"{base}/chat/completions", headers=headers, json=body)
+        resp.raise_for_status()
+        return resp.json()
+
+
+# Sentinel: the chat transport itself failed (vs "" for a model that answered nothing).
+# run_lexical_pass maps it to `generation_failed` so the two failure families stay
+# countable apart in `lexical_fallback`, exactly as the LightRAG route counts them.
+_TRANSPORT_FAILED = object()
+
+
+async def generate_direct(prompt: str, *,
+                          post: Optional[Any] = None,
+                          sleep: Any = asyncio.sleep) -> Any:
+    """One answer generation, gateway-side. Never raises.
+
+    Returns the answer text, "" for an empty completion, or ``_TRANSPORT_FAILED`` when the
+    calls themselves failed. One successful call per question; a retry happens only after
+    the transport of that same call failed (image-client discipline): an empty answer is
+    NOT retried, because a model that answers nothing for a valid prompt keeps doing it,
+    and a second attempt would double the cost of the leg for nothing.
+    """
+    _base, model, _key = resolve_lexical_endpoint()
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": settings.lexical_max_tokens,
+    }
+    if settings.lexical_no_think:
+        body["chat_template_kwargs"] = {"enable_thinking": False}
+    poster = post or _http_post_chat
+    attempts = 1 + max(0, settings.lexical_llm_retries)
+    for attempt in range(attempts):
+        try:
+            data = await poster(body, settings.lexical_llm_timeout)
+            text = str(data["choices"][0]["message"]["content"]).strip()
+            return text
+        except Exception:  # noqa: BLE001 - the leg must never become the user's failure
+            if attempt + 1 < attempts:
+                await sleep(settings.lexical_llm_retry_wait)
+    return _TRANSPORT_FAILED
+
+
+def kg_context_section(body: Any, max_chars: int) -> str:
+    """A bounded, labelled KNOWLEDGE GRAPH section from the SAME /query/data response.
+
+    ``/query/data`` answers with ``data{entities, relationships, chunks, references}``; the
+    chunk lists feed retrieval and the graph half was thrown away — the one context
+    difference from the streamed mix path, and the plausible cause of the in-context
+    declines Hermes counted. Line-whole under the cap (a half relationship is worse than
+    none), field-shape tolerant (the stack has shown more than one spelling), and "" when
+    the response carries no graph or the cap is 0. Counts of what was capped are logged by
+    the caller; nothing here raises and no text is invented: line = what the entry says.
+    """
+    if not isinstance(body, dict) or max_chars <= 0:
+        return ""
+    data = body.get("data") if isinstance(body.get("data"), dict) else body
+    lines: list[str] = []
+    entities = data.get("entities")
+    if isinstance(entities, list):
+        for entry in entities:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("entity_name") or entry.get("name") or "").strip()
+            if not name:
+                continue
+            description = str(entry.get("description") or "").strip()
+            kind = str(entry.get("entity_type") or "").strip()
+            line = f"- Entity {name}" + (f" ({kind})" if kind else "")
+            if description:
+                line += f": {description}"
+            lines.append(line)
+    relationships = data.get("relationships")
+    if isinstance(relationships, list):
+        for entry in relationships:
+            if not isinstance(entry, dict):
+                continue
+            source = str(entry.get("source") or entry.get("src_id") or "").strip()
+            target = str(entry.get("target") or entry.get("tgt_id") or "").strip()
+            if not source or not target:
+                continue
+            description = str(entry.get("description") or "").strip()
+            line = f"- {source} -> {target}"
+            if description:
+                line += f": {description}"
+            lines.append(line)
+    kept: list[str] = []
+    used = 0
+    for line in lines:
+        cost = len(line) + (1 if kept else 0)
+        if used + cost > max_chars:
+            break
+        kept.append(line)
+        used += cost
+    return "\n".join(kept)
+
+
 async def run_lexical_pass(question: str, bridge_payload: dict[str, Any], client: Any, *,
-                           weak_markers: Sequence[str]) -> LexicalOutcome:
+                           weak_markers: Sequence[str],
+                           chat_post: Optional[Any] = None) -> LexicalOutcome:
     """BM25 + dense -> RRF -> bypass generation. NEVER raises; on any problem answer="" + reason.
 
     `question` is the retrieval query the bridge already computed (the rewritten one when the
     follow-up was rewritten). The LLM keywords are in the payload for the dense call only —
     the BM25 query is the user/rewritten wording, per the brief.
+
+    GRAG-106 generation routes: `direct` (OpenAI-compatible chat to the profile's own answer
+    LLM — one call, no LightRAG involvement, no 65536-char request cap) whenever the
+    endpoint resolves, else `lightrag` (today's bypass /query, but the context is then built
+    under a CHARACTER cap so the request can never be 422-sized). `chat_post` injects the
+    chat transport for tests.
     """
     fields = default_fields(True)
     outcome = LexicalOutcome(fields=fields)
@@ -704,28 +896,59 @@ async def run_lexical_pass(question: str, bridge_payload: dict[str, Any], client
         if not fusion.items:
             return bail("fusion_empty")
 
-        context, kept, _dropped = build_lexical_context(fusion.items,
-                                                        settings.bridge_max_total_tokens)
-        if not kept or not context.strip():
-            return bail("context_empty")
+        # Route + prompt version, decided before the context is built because the unit of
+        # the budget depends on the route (tokens for the direct call; tokens AND characters
+        # for a LightRAG-routed one, whose request model caps /query.query at 65536 chars).
+        base, model, _key = resolve_lexical_endpoint()
+        route = "direct" if (base and model) else "lightrag"
+        version = settings.lexical_prompt_version or "v2"
+        fields["lexical_generation_route"] = route
+        fields["lexical_prompt_version"] = version
+        kg = (kg_context_section(body, settings.lexical_kg_max_chars)
+              if settings.lexical_include_kg_context else "")
 
         history_text, _history_count = history_block(bridge_payload)
         image_rule = (IMAGE_MATERIAL_RULE
                       if settings.image_citation_notes_enabled
-                      and image_citations.has_image_markers(context) else "")
-        generation_payload: dict[str, Any] = {
-            "query": lexical_generation_prompt(question, context, history_text,
-                                               image_rule=image_rule),
-            "mode": "bypass",
-            "include_references": False,
-        }
-        if isinstance(bridge_payload.get("conversation_history"), list) and bridge_payload["conversation_history"]:
-            generation_payload["conversation_history"] = bridge_payload["conversation_history"]
-        try:
-            generation = await client.post_json("/query", generation_payload)
-        except Exception:
-            return bail("generation_failed")
-        answer = str(generation.get("response", "")).strip() if isinstance(generation, dict) else ""
+                      and image_citations.has_image_markers("\n".join(
+                          item.get("content") or "" for item in fusion.items)) else "")
+        max_chars: Optional[int] = None
+        if route == "lightrag":
+            # Overhead = the identical prompt built around an EMPTY context; the template
+            # interpolates the context exactly once, so overhead + len(context) is the exact
+            # final prompt length and the cap below cannot be wrong by construction.
+            overhead = len(lexical_generation_prompt(question, "", history_text,
+                                                     image_rule=image_rule,
+                                                     kg_context=kg, version=version))
+            max_chars = max(0, settings.lexical_max_context_chars - overhead)
+        context, kept, trimmed = build_lexical_context(fusion.items,
+                                                       settings.bridge_max_total_tokens,
+                                                       max_chars=max_chars)
+        fields["lexical_context_chunks_used"] = len(kept)
+        fields["lexical_context_trimmed"] = trimmed
+        if not kept or not context.strip():
+            return bail("context_empty")
+
+        prompt = lexical_generation_prompt(question, context, history_text,
+                                           image_rule=image_rule, kg_context=kg,
+                                           version=version)
+        if route == "direct":
+            answer = await generate_direct(prompt, post=chat_post)
+            if answer is _TRANSPORT_FAILED:
+                return bail("generation_failed")
+        else:
+            generation_payload: dict[str, Any] = {
+                "query": prompt,
+                "mode": "bypass",
+                "include_references": False,
+            }
+            if isinstance(bridge_payload.get("conversation_history"), list) and bridge_payload["conversation_history"]:
+                generation_payload["conversation_history"] = bridge_payload["conversation_history"]
+            try:
+                generation = await client.post_json("/query", generation_payload)
+            except Exception:
+                return bail("generation_failed")
+            answer = str(generation.get("response", "")).strip() if isinstance(generation, dict) else ""
         if not answer:
             return bail("generation_empty")
         if declined(answer, weak_markers):

@@ -375,6 +375,41 @@ class Settings(BaseSettings):
     # gateway cannot prevent, so do not create one: mount it :ro.
     lexical_chunks_dir: str = Field(default="lightrag_store", alias="LEXICAL_CHUNKS_DIR")
 
+    # ── GRAG-106: the lexical leg's generation ──────────────────────
+    # Hermes phase 2: run_lexical_pass built the context to the 64000-TOKEN budget but
+    # LightRAG's /query request model hard-caps the query string at 65536 CHARACTERS, so
+    # every real generation 422'd and silently fell back. The direct route below generates
+    # the answer from the gateway against the SAME answer LLM LightRAG would have used
+    # (defaults fall back to the profile's LLM_BINDING_HOST / LLM_MODEL /
+    # LLM_BINDING_API_KEY, exactly like the keyword and rewrite steps); with no endpoint
+    # resolvable the generation stays LightRAG-routed but is then capped in the RIGHT unit:
+    # the full prompt in characters, so a 422 becomes structurally impossible.
+    lexical_max_context_chars: int = Field(default=60_000, alias="LEXICAL_MAX_CONTEXT_CHARS")
+    # /query/data already returns data{entities, relationships} beside the chunks; the
+    # streamed mix path answers with that graph side, the chunks-only bypass prompt lacked
+    # it (the plausible cause of 6 in-context declines). Bounded, line-whole, labelled.
+    lexical_include_kg_context: bool = Field(default=True, alias="LEXICAL_INCLUDE_KG_CONTEXT")
+    lexical_kg_max_chars: int = Field(default=8_000, alias="LEXICAL_KG_MAX_CHARS")
+    # Per-step endpoint overrides for the direct generation call, mirroring the keyword
+    # step; unset means "use the profile's LLM_BINDING_* the whole gateway already has".
+    lexical_llm_base_url: Optional[str] = Field(default=None, alias="LEXICAL_LLM_BASE_URL")
+    lexical_llm_model: Optional[str] = Field(default=None, alias="LEXICAL_LLM_MODEL")
+    lexical_llm_api_key: Optional[str] = Field(default=None, alias="LEXICAL_LLM_API_KEY")
+    # Generous per-attempt timeout (Hermes medians: ~30 s direct, ~124 s streamed); retries
+    # only after a TRANSPORT failure of the one generation call — still at most one answer
+    # per question — same discipline as the image clients.
+    lexical_llm_timeout: int = Field(default=300, alias="LEXICAL_LLM_TIMEOUT")
+    lexical_llm_retries: int = Field(default=1, alias="LEXICAL_LLM_RETRIES")
+    lexical_llm_retry_wait: float = Field(default=10.0, alias="LEXICAL_LLM_RETRY_WAIT")
+    lexical_max_tokens: int = Field(default=4096, alias="LEXICAL_MAX_TOKENS")
+    lexical_no_think: bool = Field(default=False, alias="LEXICAL_NO_THINK")
+    # Which decline-threshold prompt the leg answers with, logged on every attempt so a run
+    # can attribute answer changes to the wording, not the model. v1 is the original GRAG-104
+    # wording (refusal unless the material states the exact fact); v2, what Hermes' 16-of-38
+    # decline measurement motivated: answer whenever relevant evidence is present, name
+    # precisely what is missing, decline only when the context is irrelevant.
+    lexical_prompt_version: str = Field(default="v2", alias="LEXICAL_PROMPT_VERSION")
+
     # ── GRAG-95 (IMG-04): image collector bounds, consumed by app/image_collect.py ──
     # Nothing is wired into the worker yet (that is IMG-08 behind IMAGE_INGEST_ENABLED),
     # so these knobs change no current behaviour; they bound the collector when it runs.
