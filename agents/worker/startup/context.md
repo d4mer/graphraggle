@@ -1,6 +1,7 @@
 # worker — startup context
 
-Updated: 2026-12-16 ~11:05Z, GRAG-104 **handed back, awaiting the lead's merge**.
+Updated: 2026-12-16 ~12:40Z, GRAG-104 **merged** (worktree cleaned); GRAG-94 **handed
+back, awaiting merge**.
 
 ## Identity / first moves after a restart
 
@@ -12,17 +13,34 @@ rig queue inbox-pending dev-worker@graphraggle
 
 Then read this file. Repo: `/home/maverick/work/graphraggle` (cwd). Venv: `.venv/` (Python
 3.14). Tests: `.venv/bin/python -m pytest tests/ -q`.
-**Baseline: 1923 passed / 2 skipped / 2 warnings / 346 subtests** on `origin/master`; my open
-branch measures **1971 passed / 2 skipped / 2 warnings / 346 subtests**. Verify before
+**Baseline: 1971 passed / 2 skipped / 2 warnings / 346 subtests** on local master (now
+includes GRAG-104 lexical); the open img03 branch measures **1989 / 2 / 346**. Verify before
 comparing numbers after a merge.
 
 ## State of play
 
-Queue row `qitem-20261216092407-8536a9ca2920bbd9` (GRAG-104, lexical BM25 leg): **implemented,
-suite green, Plane In Review, queue handoff sent**. Branch `worker/lexical-bm25-leg` @
-`4780e36`, worktree `/home/maverick/work/graphraggle-lexical` (from master `808fc43`).
-NOT pushed — the lead merges; after the merge I remove the worktree + branch (`git branch -d`)
-and refresh this file. Report: `/home/maverick/work/patches/qitem-20261216092407/handoff-body.md`.
+1. GRAG-104 lexical BM25 leg — **MERGED by the lead** (was `4780e36`); worktree and branch
+   removed. Report: /home/maverick/work/patches/qitem-20261216092407/handoff-body.md
+2. GRAG-94 IMG-03 synthetic image fixtures — branch `worker/synthetic-image-fixtures` @
+   `f75652b`, worktree `/home/maverick/work/graphraggle-img03` (from master `974a0af`).
+   Plane In Review. Long report: /home/maverick/work/patches/qitem-20261216101500/handoff-body.md
+After each merge I remove its worktree + branch (`git worktree remove`, `git branch -d`) and
+refresh this file. Suite on the img03 branch (which contains lexical): **1989 passed / 2
+skipped / 2 warnings / 346 subtests**.
+
+## What IMG-03 is (for the next seat — the later image rows test against this)
+`scripts/make_synthetic_images.py`: seeded generator (Pillow + python-pptx only; PDFs
+hand-built bytes + DCTDecode JPEG XObjects — no reportlab/pypdf needed) → 5 documents
+(`report_northwind.pdf` logo-on-all-6-pages + images p2/3/5 + two-image p3; `scan_only.pdf`
+no text layer; `status_memo.docx` paragraph+table-cell images; `picture_only.docx` →
+docx_empty today; `quarterly_deck.pptx` slide/picture-only/grouped pictures + logo on all 11
+LAYOUTS via layout XML injection), 11 images over the 6 kinds (PNG/JPEG/TIFF/WEBP),
+corrupt + 20.3MP oversized, `embedded/` exact in-document bytes (join by `embedded_sha256`).
+Manifest schema v1 = the contract (see GRAG-94 Plane comments + report): locations
+page/slide/slide_layout/paragraph/table_cell + group_shape, document_order_index,
+expected_strings. pytest: session fixture `image_bundle` (tests/image_fixtures.py, registered
+in tests/conftest.py tail) → {"root","manifest"}. Determinism trap fixed: `Image.effect_noise`
+uses the process-global C rand state → seeded `randbytes` noise instead.
 
 ## What GRAG-104 is (one paragraph for the next seat)
 
