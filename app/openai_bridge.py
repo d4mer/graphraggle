@@ -138,6 +138,11 @@ def citation_annotations(
         company = entry.get("company")
         if isinstance(company, str) and company.strip():
             title = f"{title} — {company.strip()}"
+        # IMG-09: an image note rides the title (and with it the synthetic annotation
+        # URL) — only ever present when IMAGE_CITATION_NOTES_ENABLED attached one.
+        image_note = entry.get("image_note")
+        if isinstance(image_note, str) and image_note.strip():
+            title = f"{title} {image_note.strip()}"
         annotations.append({
             "type": "url_citation",
             "url_citation": {"url": f"{base}/{quote(title, safe='')}", "title": title},

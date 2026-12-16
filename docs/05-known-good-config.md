@@ -654,6 +654,12 @@ changes, so documents must be re-ingested (delete + rescan) for image text to ap
 and the OCR reader service (sigma, `services/image_reader/`) must be reachable from the
 worker container. Nothing is deployed dark here.
 
+Its companion flag, `IMAGE_CITATION_NOTES_ENABLED` (default OFF, GRAG-100), makes the
+Sources block and the OpenAI-door annotations SAY when cited text came from an image —
+document-level on the streamed bridge path (from the counters above), exact page/slide
+where the gateway sees chunk text (lexical leg, company-scoped pass). Vocabulary and
+rules: `docs/06-api-reference.md`.
+
 ## oMLX Behaviour Notes (measured 2026-10-09)
 
 1. The `tps` oMLX reports for **non-streaming** requests includes prefill, so it is

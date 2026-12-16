@@ -257,7 +257,24 @@ Ollama door. With `BRIDGE_CITATIONS_ENABLED=True` and
 text `**Sources**` block is dropped from the body; otherwise the block stays.
 A non-streaming response keeps the block and attaches the annotations to
 `choices[0].message.annotations`, because Open WebUI 0.12.0 reads annotations
-only on a streaming completion. See `docs/07-openwebui-guide.md`.
+only on a streaming completion. See `docs/07-openwebui-guide.md`
+
+**Image-derived text says so (GRAG-100, `IMAGE_CITATION_NOTES_ENABLED`, default off).**
+When the worker ingested a document with `IMAGE_INGEST_ENABLED` on, parts of its stored
+text were read from pictures by an OCR/vision model (marked `[Image p.N]` / `[Image slide N]`
+/ `[Image]` blocks — see `docs/05-known-good-config.md`). With `IMAGE_CITATION_NOTES_ENABLED`
+on, a Sources entry for such a document says so: a document cited through the streamed
+bridge path gets ` (contains text read from images)` — that path's references carry only
+file paths, so it never claims a page — while paths that see the chunk text (the lexical
+leg, the company-scoped retrieval pass) get the actual positions from the markers
+themselves: ` (image text p.3)`, ` (image text slide 1, slide 4)`, ` (image text)` when
+the marker carried no position, and `+N` when more than three positions exist. Door
+`url_citation` titles carry the same note (and with it the synthetic annotation URL).
+On the lexical generation path the model is also instructed, only when the material
+actually carries markers, to attribute image text as image text. A `[Image …: not read]`
+marker contributes no generated text and is never annotated. Flag off: no citation ever
+carries the field and every Sources block and annotation is byte-identical to before.
+The bridge log line gained `image_cited` (count only, never text).
 
 **When the answer model fails, the completion is still a completion.** Since 2026-12-15 both
 doors return HTTP 200 with a real assistant message —

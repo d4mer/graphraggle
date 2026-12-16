@@ -439,6 +439,10 @@ class Settings(BaseSettings):
     # Cap on images PROCESSED (OCR'd) per worker scan across all documents; over-cap
     # images are counted and produce nothing. Per-document bound is IMAGE_MAX_IMAGES_PER_DOC.
     image_max_images_per_run: int = Field(default=1000, alias="IMAGE_MAX_IMAGES_PER_RUN")
+    # IMG-09 citation annotation (GRAG-100). Off (default) = no citation ever carries
+    # image evidence and every Sources block / door annotation is byte-identical.
+    image_citation_notes_enabled: bool = Field(default=False,
+                                               alias="IMAGE_CITATION_NOTES_ENABLED")
 
     multi_query_enabled: bool = Field(default=False, alias="MULTI_QUERY_ENABLED")
     multi_query_long_query_words: int = Field(default=20, alias="MULTI_QUERY_LONG_QUERY_WORDS")
