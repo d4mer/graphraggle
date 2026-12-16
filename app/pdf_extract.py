@@ -175,7 +175,7 @@ def _run_pdftotext(path: Path, *, timeout: float = 120.0) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def _extract_with_pypdf(path: Path) -> str:
+def _extract_pages_with_pypdf(path: Path) -> list[str]:
     try:
         from pypdf import PdfReader        # noqa: PLC0415 - optional at install time
     except ImportError as exc:
@@ -195,7 +195,11 @@ def _extract_with_pypdf(path: Path) -> str:
                               error_code=PDF_EXTRACT_FAILED) from exc
     if not pages:
         raise PdfExtractError("PDF has no pages", error_code=PDF_EXTRACT_FAILED)
-    return "\n\n".join(pages)
+    return pages
+
+
+def _extract_with_pypdf(path: Path) -> str:
+    return "\n\n".join(_extract_pages_with_pypdf(path))
 
 
 def extract_pdf_text_with_backend(path: Path, *, backend: str = "auto") -> tuple[str, str]:
@@ -239,6 +243,42 @@ def extract_pdf_text_with_backend(path: Path, *, backend: str = "auto") -> tuple
 def extract_pdf_text(path: Path, *, backend: str = "auto") -> str:
     """The text only. See :func:`extract_pdf_text_with_backend` for the backend."""
     return extract_pdf_text_with_backend(path, backend=backend)[0]
+
+
+def extract_pdf_pages(path: Path, *, backend: str = "auto") -> list[str]:
+    """One cleaned text string per PDF page, page order preserved.
+
+    This is what lets the insertion row (IMG-08) place an ``[Image p.N]`` marker on the
+    page an image actually sits on: today's single-string extraction throws the page
+    breaks away (``_PAGE_BREAK.sub``) and nothing downstream can recover them.
+
+    Contract, stated exactly (pinned by tests):
+    * each page string went through the same ``clean_extracted_text`` +
+      ``join_wrapped_rows`` pipeline as today, page by page;
+    * for the ``pdftotext`` backend ``"\n\n".join(extract_pdf_pages(p)) ==
+      extract_pdf_text(p)`` EXACTLY (the page break today already leaves a blank line,
+      and ``join_wrapped_rows`` never merges across a blank line, so per-page reassembly
+      cannot differ from whole-document reassembly);
+    * a page with no text layer yields ``""`` and the list KEEPS it - page numbers must
+      stay true. Unlike ``extract_pdf_text`` this function never raises ``pdf_empty``:
+      a scan is precisely the case the caller needs page alignment for.
+    """
+    requested = (backend or "auto").strip().lower()
+    if requested not in ("auto", "pdftotext", "pypdf"):
+        raise PdfExtractError(f"unknown PDF text backend {requested!r} "
+                              "(auto, pdftotext or pypdf)", error_code=PDF_EXTRACT_FAILED)
+    if requested == "pypdf":
+        raw_pages = _extract_pages_with_pypdf(path)
+    elif requested == "pdftotext" or pdftotext_available():
+        if requested == "pdftotext" and not pdftotext_available():
+            raise PdfExtractError("pdftotext is not on PATH", error_code=PDF_LIB_MISSING)
+        raw_pages = _run_pdftotext(path).split("\f")
+        if raw_pages and not raw_pages[-1].strip():   # poppler ends the last page with \f
+            raw_pages.pop()
+    else:
+        raw_pages = _extract_pages_with_pypdf(path)
+    return [join_wrapped_rows(clean_extracted_text(raw)) if raw.strip() else ""
+            for raw in raw_pages]
 
 
 def extract_pdf_payload_with_backend(path: Path, *, max_bytes: int = 0, max_chars: int = 0,

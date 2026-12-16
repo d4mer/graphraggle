@@ -1980,3 +1980,44 @@ identity, the chunks/references one-pool rule, the context cap's prefix rule), a
 end-to-end incl. citation sink and payloads, every fallback reason driving today's path
 unchanged, the keyword-outage and company-scoping handbacks, and the log line carrying counts
 with no chunk text).
+
+## 2026-12-16 — image collector with page-aware PDF text (GRAG-95 / IMG-04)
+
+`app/image_collect.py` (new): `collect_images(path, config=...) -> list[ImageRef]` for
+PDF/DOCX/PPTX and standalone `.png .jpg .jpeg .tif .tiff .webp`. Pure and bounded: no
+network, no models, nothing stored, no worker wiring (accepting image files as documents
+stays IMG-08's flagged decision). Each `ImageRef` carries sha256, mime, width/height, byte
+size, a lazy `read_bytes()`, `source_type`, position (`page` 1-based / `slide` 1-based /
+`section_index` block index for DOCX and PPTX layout pictures), `order_index`, `in_table`,
+the furniture verdict (`decoration` + `decoration_reason`) and the limit verdict
+(`skipped_reason`). Backends and why: PDF images via poppler's `pdfimages -j -png -p`
+(poppler-utils is already the worker's default PDF text backend and `-j` copies embedded
+JPEG streams byte-for-byte, so extractions join back to the IMG-03 manifest's
+`embedded_sha256` exactly; pypdf is optional at install time and not present in the dev
+environment, so it cannot be the provable primary path); DOCX via the stdlib ZIP/XML route
+mirroring `_iter_blocks` order; PPTX via python-pptx walking exactly
+`pptx_extract._reading_order`, recursing into group shapes. Dimensions and corruption come
+from the image header plus a container-tail check read by this module itself — no Pillow
+dependency added to the gateway/worker images. Furniture rules (reported, never silently
+dropped): side below `IMAGE_MIN_SIDE` (100), aspect at or above `IMAGE_MAX_ASPECT_RATIO`
+(10.0), the same bytes on at least `IMAGE_LOGO_MIN_PLACEMENTS` (3) distinct positions, and
+PPTX layout/master pictures (`layout_or_master`). Limits, all flagged not raised:
+`IMAGE_MAX_IMAGES_PER_DOC` (200), `IMAGE_MAX_PIXELS` (16,000,000 — below the oversized
+fixture's 20.28 MP on purpose), `IMAGE_MAX_IMAGE_BYTES` (25,000,000); a corrupt image never
+raises out of the collector. `collect_report(path)` is the counts-only view for ops/Hermes.
+
+`app/pdf_extract.py` gained `extract_pdf_pages(path) -> list[str]` — one cleaned string per
+page, page-aligned empty strings kept for scan pages, each page through the same
+`clean_extracted_text` + `join_wrapped_rows` pipeline. The contract tests pin:
+`"\n\n".join(extract_pdf_pages(p)) == extract_pdf_text(p)` byte-for-byte for the poppler
+backend (the page break already leaves a blank line today and row reassembly never crosses
+a blank line). `extract_pdf_text`/`extract_pdf_payload*` are unchanged; existing tests
+untouched. This is what lets IMG-08 place `[Image p.N]` markers on the right page.
+
+Tests: `tests/test_image_collect.py` — 19 tests on the IMG-03 fixtures: every image found on
+its page/slide with correct order (incl. the grouped picture and the 11 layout logos),
+manifest joins by `embedded_sha256`, docx paragraph/table-cell positions with `in_table`,
+image-only DOCX returning images though its text raises `docx_empty`, corrupt and oversized
+flagged not raised, config-bounded limits, lazy readers re-hashing to the recorded sha,
+header parsing for webp/tiff/jpeg without Pillow, and the page-text contract above. Suite:
+`2008 passed, 2 skipped, 2 warnings, 346 subtests passed` (was 1989 / 2 / 346).
