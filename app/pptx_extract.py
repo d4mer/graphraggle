@@ -64,7 +64,8 @@ def cap_extracted_text(text: str, max_chars: int | None) -> str:
     return text[:keep].rstrip() + marker
 
 
-def extract_pptx_text(path: Path) -> str:
+def extract_pptx_text(path: Path,
+                    image_lines: dict[int, list[str]] | None = None) -> str:
     """Return per-slide structured text for a ``.pptx`` file.
 
     Layout, in slide order::
@@ -106,13 +107,15 @@ def extract_pptx_text(path: Path) -> str:
 
     blocks: list[str] = []
     for index, slide in enumerate(presentation.slides, start=1):
-        block = _slide_block(index, slide)
+        block = _slide_block(index, slide,
+                             (image_lines or {}).get(index))
         if block:
             blocks.append(block)
     return clean_extracted_text("\n\n".join(blocks))
 
 
-def _slide_block(index: int, slide: Any) -> str:
+def _slide_block(index: int, slide: Any,
+                 image_lines: list[str] | None = None) -> str:
     title, title_shape_id = _slide_title(slide)
     heading = f"## Slide {index}: {title or '(untitled)'}"
     if _is_hidden(slide):
@@ -121,6 +124,9 @@ def _slide_block(index: int, slide: Any) -> str:
     lines: list[str] = [heading]
     for shape in _reading_order(slide.shapes):
         lines.extend(_shape_lines(shape, skip_shape_id=title_shape_id))
+    if image_lines:
+        # IMG-08: the slide's image blocks go after its text, before [Notes].
+        lines.extend(image_lines)
 
     notes = _notes_text(slide)
     if notes:

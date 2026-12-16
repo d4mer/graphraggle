@@ -14,7 +14,11 @@ from .config import settings
 from .lightrag_client import client
 from .docx_extract import DocxExtractError, extract_docx_payload
 from .embed_tokenizer import EmbedTokenizerError, load_embed_tokenizer
-from .pdf_extract import PdfExtractError, extract_pdf_payload_with_backend
+from .image_ingest import (IMAGE_EXTENSIONS, ImageServicesDown, ImageStats, RunBudget,
+                           docx_hook, pdf_backend_used_label, pdf_text_with_images,
+                           plan_images, pptx_lines, standalone_image_text)
+from .pdf_extract import (PDF_EXTRACT_FAILED, PdfExtractError,
+                          extract_pdf_payload_with_backend)
 from .pptx_extract import PptxExtractError, cap_extracted_text, extract_pptx_text
 from .topic_embedder import embedder_from_settings
 from .state_store import (
@@ -605,12 +609,13 @@ def extract_binary_payload(path: Path) -> str:
     return extract_binary_payload_with_backend(path)[0]
 
 
-def extract_pptx_payload(path: Path) -> str:
+def extract_pptx_payload(path: Path, *,
+                         image_lines: dict[int, list[str]] | None = None) -> str:
     """Byte-guard, extract, normalise and cap a .pptx submission payload.
 
-    Raises :class:`PptxExtractError` with the worker ``error_code``. python-pptx
-    loads the whole package into memory, so ``WORKER_PPTX_MAX_BYTES`` is the
-    guard against the zip-bomb class of files.
+    ``image_lines`` (IMG-08, already-planned blocks keyed by slide number): the deck is
+    extracted with those lines spliced into their slides, so a picture-only slide is no
+    longer empty. None (flag off) keeps the extraction byte-identical to before.
     """
     limit = int(settings.worker_pptx_max_bytes or 0)
     if limit:
@@ -620,7 +625,7 @@ def extract_pptx_payload(path: Path) -> str:
                 f"PPTX too large to extract: {size} bytes exceeds WORKER_PPTX_MAX_BYTES={limit}",
                 error_code="pptx_extract_failed",
             )
-    text = normalize_text_submission_payload(extract_pptx_text(path))
+    text = normalize_text_submission_payload(extract_pptx_text(path, image_lines))
     if not text.strip():
         raise PptxExtractError(
             "PPTX extraction produced no text; nothing to submit",
@@ -637,6 +642,66 @@ def parse_warning_metadata(raw: str | None) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {"legacy_warning": raw}
     return parsed if isinstance(parsed, dict) else {}
+
+
+# ── image ingest runtime (IMG-08, behind IMAGE_INGEST_ENABLED) ────────────────
+
+_IMAGE_RUNTIME: dict[str, Any] = {}
+
+
+def _image_runtime() -> tuple[Any, Any]:
+    """One (OCR, VLM) client pair per worker process, sharing the sha256 result cache.
+
+    Created on first flagged document; construction cannot fail the pipeline (the cache
+    degrades internally, the clients never raise for service reasons). The gateway and
+    this worker each hold ONE pair, so the OCR cache file is exactly the shared surface
+    the IMG-06 design intends.
+    """
+    if not _IMAGE_RUNTIME:
+        from .image_cache import ImageCache
+        from .image_ocr import OcrClient
+        from .image_vlm import VlmClient
+        cache = ImageCache(settings.image_cache_path)
+        _IMAGE_RUNTIME["ocr"] = OcrClient(cache=cache)
+        _IMAGE_RUNTIME["vlm"] = VlmClient(cache=cache)
+    return _IMAGE_RUNTIME["ocr"], _IMAGE_RUNTIME["vlm"]
+
+
+async def _record_image_services_down(path: Path, digest: str, byte_size: int,
+                                       existing: dict | None, warnings_json: str | None,
+                                       stats: ImageStats) -> None:
+    """Operator rule: the OCR service answered nothing for ANY image, so the document
+    is NOT ingested text-only. Retryable: `image_services_unreachable` is not in
+    NON_RETRYABLE_FAILURE_CODES, so the existing failure-retry path picks it up when
+    the service is back."""
+    await update_document_state(
+        str(path),
+        sha256=digest,
+        status="failed",
+        validation_state=existing.get("validation_state") if existing else "accept",
+        error_stage="image_services",
+        error_code="image_services_unreachable",
+        error_message="Image reader service answered nothing; document not ingested "
+                      "text-only",
+        error_detail=None,
+        last_error="image_services_unreachable",
+        track_id=None,
+        query_ready=False,
+        content_hash=digest,
+        byte_size=byte_size,
+        ingested_at=None,
+        warnings_json=merge_warning_metadata(
+            warnings_json,
+            duplicate_of=None,
+            worker_updates=cleared_reindex_updates({
+                "dedupe_action": None,
+                "failure_class": "transient",
+                "submission_blocked": None,
+                "retryable": True,
+                "image_ingest": stats.as_dict(),
+            }),
+        ),
+    )
 
 
 def merge_warning_metadata(
@@ -984,6 +1049,7 @@ async def submit_file(
     *,
     retry_reason: str | None = None,
     read_path: Path | None = None,
+    image_budget: RunBudget | None = None,
 ) -> None:
     """Submit one file. ``path`` is the LOGICAL path (the state row's key, and the name the
     gateway sends upstream); ``read_path`` is where the bytes actually are when that differs,
@@ -1058,6 +1124,7 @@ async def submit_file(
     text_payload = None
     prepared_chain = False
     prep_updates: dict[str, Any] = {}
+    image_stats: ImageStats | None = None
     structure_params: dict[str, Any] | None = None
     structure_updates: dict[str, Any] = {}
     if source_file.suffix.lower() in TEXT_EXTENSIONS:
@@ -1102,7 +1169,22 @@ async def submit_file(
         # packet-27: extract the deck (slides, tables, groups, notes) and submit
         # it as text. LightRAG's own pptx extractor drops all of that.
         try:
-            text_payload = extract_pptx_payload(source_file)
+            if settings.image_ingest_enabled:
+                image_stats = ImageStats()
+                ocr_client, vlm_client = _image_runtime()
+                blocks = await plan_images(source_file, ocr_client=ocr_client,
+                                           vlm_client=vlm_client, cfg=settings,
+                                           budget=image_budget, stats=image_stats)
+                text_payload = extract_pptx_payload(
+                    source_file, image_lines=pptx_lines(blocks, image_stats, settings))
+            else:
+                text_payload = extract_pptx_payload(source_file)
+        except ImageServicesDown:
+            await _record_image_services_down(path, digest, byte_size, existing,
+                                              warnings_json, image_stats or ImageStats())
+            warn(f"Image services unreachable for {path}: document left retryable, "
+                 "not ingested text-only")
+            return
         except PptxExtractError as exc:
             await update_document_state(
                 str(path),
@@ -1136,7 +1218,46 @@ async def submit_file(
     elif uses_binary_extract(source_file):
         kind = source_file.suffix.lower().lstrip(".")
         try:
-            text_payload, backend_used = extract_binary_payload_with_backend(source_file)
+            if settings.image_ingest_enabled:
+                image_stats = ImageStats()
+                ocr_client, vlm_client = _image_runtime()
+                if kind == "pdf":
+                    limit = int(settings.worker_pdf_max_bytes or 0)
+                    if limit and source_file.stat().st_size > limit:
+                        raise PdfExtractError(
+                            f"PDF too large to extract: {source_file.stat().st_size} "
+                            "bytes exceeds the configured limit",
+                            error_code=PDF_EXTRACT_FAILED)
+                    text = await pdf_text_with_images(
+                        source_file, ocr_client=ocr_client, vlm_client=vlm_client,
+                        cfg=settings, budget=image_budget, stats=image_stats)
+                    if not text.strip():
+                        raise PdfExtractError(
+                            "PDF carries no text and no readable images "
+                            "(page-wise extraction)", error_code="pdf_empty")
+                    text = cap_extracted_text(
+                        normalize_text_submission_payload(text),
+                        int(settings.worker_pdf_max_chars or 0) or None)
+                    backend_used = pdf_backend_used_label(settings)
+                else:
+                    blocks = await plan_images(source_file, ocr_client=ocr_client,
+                                               vlm_client=vlm_client, cfg=settings,
+                                               budget=image_budget, stats=image_stats)
+                    text = extract_docx_payload(
+                        source_file,
+                        max_bytes=int(settings.worker_docx_max_bytes or 0),
+                        max_chars=int(settings.worker_docx_max_chars or 0),
+                        image_hook=docx_hook(blocks, image_stats, settings))
+                    backend_used = None
+                text_payload = text
+            else:
+                text_payload, backend_used = extract_binary_payload_with_backend(source_file)
+        except ImageServicesDown:
+            await _record_image_services_down(path, digest, byte_size, existing,
+                                              warnings_json, image_stats or ImageStats())
+            warn(f"Image services unreachable for {path}: document left retryable, "
+                 "not ingested text-only")
+            return
         except (PdfExtractError, DocxExtractError) as exc:
             # Never lose a document: the parser failed, so do what this file did before
             # the route existed and let LightRAG parse the bytes. The reason is recorded
@@ -1155,6 +1276,40 @@ async def submit_file(
             structure_updates = {"structure_extract": "worker", "structure_extract_kind": kind}
             if backend_used:
                 structure_updates["structure_extract_backend"] = backend_used
+
+    elif settings.image_ingest_enabled and source_file.suffix.lower() in IMAGE_EXTENSIONS:
+        # IMG-08: a standalone image file is a document whose whole text is one image
+        # block. Accepted only while the flag is on — with it off the extension stays
+        # unsupported_extension, byte-identical to before.
+        try:
+            image_stats = ImageStats()
+            ocr_client, vlm_client = _image_runtime()
+            text_payload = await standalone_image_text(
+                source_file, ocr_client=ocr_client, vlm_client=vlm_client,
+                cfg=settings, budget=image_budget, stats=image_stats)
+        except ImageServicesDown:
+            await _record_image_services_down(path, digest, byte_size, existing,
+                                              warnings_json, image_stats or ImageStats())
+            warn(f"Image services unreachable for {path}: document left retryable, "
+                 "not ingested text-only")
+            return
+        else:
+            if text_payload is not None and text_payload.strip():
+                structure_updates = {"structure_extract": "worker",
+                                     "structure_extract_kind": "image"}
+            else:
+                # Nothing readable and nothing failed (run budget exhausted): never lose
+                # the document — the byte upload is the pre-flag behaviour for it.
+                text_payload = None
+                structure_updates = {
+                    "structure_extract": "fallback_upload",
+                    "structure_extract_kind": "image",
+                    "structure_extract_error": "image_no_text",
+                }
+
+    if image_stats is not None:
+        # Counts only, never text: Hermes can verify an image run from the row.
+        structure_updates["image_ingest"] = image_stats.as_dict()
 
     if text_payload is not None and not prepared_chain:
         # Extracted text takes the same preparation order as a text file: transcript
@@ -1717,7 +1872,8 @@ async def move_processed_file(doc: dict[str, Any]) -> dict[str, Any]:
 
 
 async def handle_candidate(path: Path, source_type: str, root: Path,
-                           *, read_path: Path | None = None) -> None:
+                           *, read_path: Path | None = None,
+                           image_budget: RunBudget | None = None) -> None:
     """One scanned file. ``path`` is the logical path (row key, upstream name);
     ``read_path`` is where its bytes are when that is not ``path`` - a document already moved
     to the processed folder and sent back to work by a reindex. Every state write below is
@@ -1950,11 +2106,15 @@ async def handle_candidate(path: Path, source_type: str, root: Path,
             worker_updates=cleared_reindex_updates(cross_company_guard_updates(cross_company_match)),
         ),
     )
-    await submit_file(path, source_type, digest, retry_reason=retry_reason, read_path=source_file)
+    await submit_file(path, source_type, digest, retry_reason=retry_reason,
+                    read_path=source_file, image_budget=image_budget)
 
 
 async def scan_once() -> None:
     processed = configured_processed_root()
+    # One image budget per scan (IMAGE_MAX_IMAGES_PER_RUN across every document the
+    # scan touches); 0 or empty means unlimited.
+    image_budget = RunBudget(int(settings.image_max_images_per_run or 0) or None)
     for base, source_type in ((Path(settings.source_docs_dir), "filesystem"), (Path(settings.uploads_dir), "upload")):
         if not base.exists():
             continue
@@ -1979,7 +2139,9 @@ async def scan_once() -> None:
                 await mark_skipped_by_name(path, base, source_type, matched)
                 continue
             company, company_source, company_source_detail = infer_company_from_path(path, base, source_type)
-            if path.suffix.lower() not in SUPPORTED:
+            if path.suffix.lower() not in SUPPORTED and not (
+                    settings.image_ingest_enabled
+                    and path.suffix.lower() in IMAGE_EXTENSIONS):
                 await upsert_document(
                     document_id=str(uuid.uuid4()),
                     path=str(path),
@@ -2001,7 +2163,7 @@ async def scan_once() -> None:
                 )
                 continue
             try:
-                await handle_candidate(path, source_type, base)
+                await handle_candidate(path, source_type, base, image_budget=image_budget)
             except Exception as exc:
                 existing = await get_document_by_path(str(path))
                 if existing:
@@ -2077,6 +2239,7 @@ async def resolve_processed_file(path: Path, processed: Path) -> dict[str, Any] 
 
 
 async def scan_processed_once(processed: Path) -> None:
+    image_budget = RunBudget(int(settings.image_max_images_per_run or 0) or None)
     """Second pass: files already moved, and the rows that still need work on them.
 
     This pass never creates a row. A file here belongs to a row that is already ``ingested``;
@@ -2106,7 +2269,8 @@ async def scan_processed_once(processed: Path) -> None:
             continue
         source_type = str(row.get("source_type") or "filesystem")
         try:
-            await handle_candidate(logical, source_type, scan_root_for(source_type), read_path=path)
+            await handle_candidate(logical, source_type, scan_root_for(source_type),
+                           read_path=path, image_budget=image_budget)
         except Exception as exc:
             # The row exists by construction here, so this reports against it; it never
             # invents one.

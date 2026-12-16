@@ -60,6 +60,8 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
+from .config import settings as _SETTINGS
+
 # macOS / Windows metadata sidecars — shared definition with worker.py.
 # AppleDouble "._" prefix files share the real file's extension, so the
 # extension-based classification alone cannot reject them.
@@ -110,7 +112,26 @@ def classify_file(filename: str) -> str:
         return "text_like"
     if ext in BINARY_OFFICE_EXTENSIONS:
         return "binary_office"
+    if _image_ingest_enabled() and ext in _image_extensions():
+        # IMG-08: while IMAGE_INGEST_ENABLED is on, an image file is a document
+        # (the worker turns it into a one-block text). Validated like other binaries;
+        # with the flag off this returns "unsupported" exactly as before.
+        return "binary_office"
     return "unsupported"
+
+
+def _image_ingest_enabled() -> bool:
+    # Module-level `settings` on purpose, like app/worker.py: the worker's branch and
+    # this gate must read the SAME object, or a test (or runtime) that reloads
+    # app.config leaves the worker's flag patched while validation reads a different
+    # instance — the standalone-image row then rejects "unsupported_extension" while
+    # the extraction branch is on. One binding, no split-brain.
+    return bool(_SETTINGS.image_ingest_enabled)
+
+
+def _image_extensions() -> frozenset[str]:
+    from .image_collect import STANDALONE_SUFFIXES   # noqa: PLC0415 - import-light
+    return frozenset(STANDALONE_SUFFIXES)
 
 
 # ---------------------------------------------------------------------------

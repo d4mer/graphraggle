@@ -425,6 +425,20 @@ class Settings(BaseSettings):
     # the conservative default). 0 = never resize; deployments without Pillow never
     # resize either (counted, never an error).
     image_vlm_max_edge: int = Field(default=1600, alias="IMAGE_VLM_MAX_EDGE")
+    # IMG-08 insertion (GRAG-99). THE flag: off (default) = stored text byte-identical
+    # to before; on = image OCR/description blocks are spliced into extracted text at
+    # the image's position, and image files become standalone documents.
+    image_ingest_enabled: bool = Field(default=False, alias="IMAGE_INGEST_ENABLED")
+    # VLM decision per image: OCR already returned AT LEAST this many text lines -> it
+    # is a text screenshot and a description would only restate it (skip the GPU).
+    # Charts/diagrams have few OCR lines, so they get the description. 0 = never VLM.
+    image_vlm_min_ocr_lines: int = Field(default=12, alias="IMAGE_VLM_MIN_OCR_LINES")
+    # Cap on one image block (marker + OCR lines + description). The tail is cut with a
+    # [truncated] line and counted; the cap bounds chunk inflation per image.
+    image_max_block_chars: int = Field(default=4000, alias="IMAGE_MAX_BLOCK_CHARS")
+    # Cap on images PROCESSED (OCR'd) per worker scan across all documents; over-cap
+    # images are counted and produce nothing. Per-document bound is IMAGE_MAX_IMAGES_PER_DOC.
+    image_max_images_per_run: int = Field(default=1000, alias="IMAGE_MAX_IMAGES_PER_RUN")
 
     multi_query_enabled: bool = Field(default=False, alias="MULTI_QUERY_ENABLED")
     multi_query_long_query_words: int = Field(default=20, alias="MULTI_QUERY_LONG_QUERY_WORDS")
