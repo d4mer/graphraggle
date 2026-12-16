@@ -2075,3 +2075,50 @@ raises, two instances sharing one file; client hit/miss (a hit opens no socket),
 retried, 400/413/503 mapping, malformed 200 → `bad_response`, unconfigured client touches
 no network, log fields serialisable and text-free. Suite:
 `2030 passed, 2 skipped, 2 warnings, 346 subtests passed` (was 2008 / 2 / 346).
+
+## 2026-12-16 — VLM description client with the number guard (GRAG-98 / IMG-07)
+
+`app/image_vlm.py` (new): `VlmClient.describe(image_bytes, ocr_text, ocr_mean_confidence=…)`
+-> `VlmResult(description, ocr_text_used, model_id, prompt_version, upstream,
+unsupported_number_sentences, status/reason)` against any OpenAI-compatible
+`/v1/chat/completions` (image as an `image_url` data URI, `temperature 0`, `max_tokens
+900` — the feasibility run's request shape). Two upstreams from env: primary =
+Gemma-3-4B on sigma's llama-server (`IMAGE_VLM_URL/_MODEL/_KEY_FILE`), fallback =
+Basalt on deltahome (`IMAGE_VLM_FALLBACK_URL/_MODEL/_KEY_FILE`, default unset = no
+fallback); key files only, read per request, never logged. A module-level asyncio lock
+keeps at most ONE primary request per process — the 2060 answers production rerank
+(:8083) and embeddings (:8084) with no fail-open. Timeouts wait (`IMAGE_VLM_TIMEOUT`
+900 s), transport failures and 5xx retry with exponential backoff (`IMAGE_VLM_RETRIES`,
+`IMAGE_VLM_RETRY_WAIT`, 60 s cap), 4xx never retry; after an upstream's retries are
+spent the next upstream takes over. Failure vocabulary is the OCR client's
+(`not_configured/unreachable/timeout/auth_failed/engine_error/bad_response`) so IMG-08
+writes one kind of marker.
+
+The prompt (`PROMPT_VERSION = "v1"`, part of the cache key) is the feasibility wording —
+describe in 2-4 sentences, list all visible text exactly — plus the authority clause:
+the OCR text travels as "text already read from this image" and the model must not
+state any number absent from it. The guard is code, not politeness:
+`guard_numbers()` drops every description sentence containing a digit group not in that
+image's OCR text (variant-tolerant: `1,250` matches `1250`) and counts them
+(`unsupported_number_sentences`) — the feasibility run measured 29 invented numbers
+across 30 images EVEN WITH hints, so this is load-bearing. The OCR text is never
+altered. Images are downscaled above `IMAGE_VLM_MAX_EDGE` (1600; gemma measured fine
+to 2000) where Pillow exists — the gateway/worker images carry no Pillow, there the
+original bytes go out and the skip is counted, never an error.
+
+Hard tail (`IMAGE_VLM_HARD_TAIL_CONFIDENCE`, default 0 = off): an image whose OCR mean
+confidence is below it routes to the fallback and ONLY the fallback (Basalt's measured
+12-107 s and 100% recall on the hard cases is why it exists). Routing decisions are
+per-image. Cache: `app/image_cache.py`, engine id = the answering model's id, version =
+`PROMPT_VERSION|sha256(ocr hint)[:16]` — re-OCR changes hints and miss on their own; a
+prompt bump is a version bump; only successes cache.
+
+Tests (21): request shape on the wire (model, data URI, prompt + OCR text, bearer from
+the key file), downscale on/off, guard unit cases (variant tolerance, no-digit
+sentences, decimals aren't boundaries), guarded+cached end-to-end (hit opens no
+request), key = hint+model+prompt-version isolation in both directions, primary outage
+-> fallback, no fallback -> typed `unreachable`, 5xx retried then fallback, timeout
+after retries, 401 not retried, three malformed-reply shapes, hard tail off by default
+and per-image when on, unconfigured client inert, two clients never hit the primary
+concurrently, log fields key-free. Suite:
+`2051 passed, 2 skipped, 2 warnings, 346 subtests passed` (was 2030 / 2 / 346).

@@ -396,6 +396,30 @@ class Settings(BaseSettings):
     image_ocr_retry_wait: float = Field(default=5.0, alias="IMAGE_OCR_RETRY_WAIT")
     image_cache_path: str = Field(default="state/image_cache.sqlite3",
                                   alias="IMAGE_CACHE_PATH")
+    # VLM descriptions (GRAG-98/IMG-07): primary = Gemma on sigma's llama-server, the
+    # 2060 shared with rerank/embeddings — the client keeps ONE primary request in
+    # flight. Fallback = Basalt on deltahome (12-107 s/image measured), unset by
+    # default = no fallback. Timeouts wait: latency is not the concern.
+    image_vlm_url: Optional[str] = Field(default=None, alias="IMAGE_VLM_URL")
+    image_vlm_model: Optional[str] = Field(default=None, alias="IMAGE_VLM_MODEL")
+    image_vlm_key_file: Optional[str] = Field(default=None, alias="IMAGE_VLM_KEY_FILE")
+    image_vlm_fallback_url: Optional[str] = Field(default=None,
+                                                  alias="IMAGE_VLM_FALLBACK_URL")
+    image_vlm_fallback_model: Optional[str] = Field(default=None,
+                                                    alias="IMAGE_VLM_FALLBACK_MODEL")
+    image_vlm_fallback_key_file: Optional[str] = Field(default=None,
+                                                       alias="IMAGE_VLM_FALLBACK_KEY_FILE")
+    image_vlm_timeout: int = Field(default=900, alias="IMAGE_VLM_TIMEOUT")
+    image_vlm_retries: int = Field(default=2, alias="IMAGE_VLM_RETRIES")
+    image_vlm_retry_wait: float = Field(default=5.0, alias="IMAGE_VLM_RETRY_WAIT")
+    # 0 disables; when set (e.g. 0.7) an image whose OCR mean confidence is below it
+    # goes straight to the fallback and only the fallback (hard tail).
+    image_vlm_hard_tail_confidence: float = Field(
+        default=0.0, alias="IMAGE_VLM_HARD_TAIL_CONFIDENCE")
+    # Long-edge downscale before sending (gemma measured fine up to 2000 px; 1600 is
+    # the conservative default). 0 = never resize; deployments without Pillow never
+    # resize either (counted, never an error).
+    image_vlm_max_edge: int = Field(default=1600, alias="IMAGE_VLM_MAX_EDGE")
 
     multi_query_enabled: bool = Field(default=False, alias="MULTI_QUERY_ENABLED")
     multi_query_long_query_words: int = Field(default=20, alias="MULTI_QUERY_LONG_QUERY_WORDS")
