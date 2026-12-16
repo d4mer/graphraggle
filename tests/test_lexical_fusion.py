@@ -145,3 +145,49 @@ class TestContextBudget(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+DOC_CHUNK = "doc-" + "0123456789abcdef" * 2 + "-chunk-004"
+
+
+class TestRealStackChunkIds(unittest.TestCase):
+    """GRAG-105: this stack's /query/data ids are doc-<hex32>-chunk-NNN; trust them."""
+
+    def test_doc_dash_chunk_shapes_are_trusted_and_others_are_not(self):
+        body = {"data": {"chunks": [
+            {"chunk_id": DOC_CHUNK, "content": "one"},
+            {"chunk_id": "chunk-" + "e" * 16, "content": "two"},
+            {"chunk_id": "b" * 32, "content": "three"},
+            {"chunk_id": "doc-nottaHEX-chunk-1", "content": "four"},
+            {"chunk_id": "doc-" + "ab" * 16 + "-chunk-notadigit", "content": "five"}]}}
+        items = dense_chunk_items(body)
+        self.assertEqual(items[0]["key"], DOC_CHUNK)
+        self.assertEqual(items[1]["key"], "chunk-" + "e" * 16)
+        self.assertEqual(items[2]["key"], "b" * 32)
+        self.assertFalse(items[3]["key"].startswith("doc-"))   # non-hex stays untrusted
+        self.assertFalse(items[4]["key"].startswith("doc-"))   # non-digit tail likewise
+
+    def test_the_same_chunk_with_and_without_an_id_never_occupies_two_slots(self):
+        with_id = {"chunk_id": DOC_CHUNK, "content": "the one text", "file_path": "p"}
+        without = {"content": "the one text", "file_path": "p"}
+        for order in ([with_id, without], [without, with_id]):
+            items = dense_chunk_items({"data": {"chunks": list(order)}})
+            self.assertEqual(len(items), 1, order[0])
+            self.assertEqual(items[0]["key"], DOC_CHUNK)       # the trusted id wins
+            self.assertEqual(items[0]["chunk_id"], DOC_CHUNK)
+
+    def test_different_text_without_ids_stays_two_slots_on_the_hash(self):
+        body = {"data": {"chunks": [{"content": "text one"}, {"content": "text two"}]}}
+        items = dense_chunk_items(body)
+        self.assertEqual(len(items), 2)
+        self.assertTrue(all(len(item["key"]) == 64 for item in items))  # hash fallback kept
+
+    def test_an_id_match_merges_dense_and_lexical_even_when_the_text_differs(self):
+        dense = [{"key": DOC_CHUNK, "chunk_id": DOC_CHUNK,
+                  "content": "alpha beta", "file_path": "p"}]
+        hits = [LexicalHit(chunk_id=DOC_CHUNK, file_path="p",
+                           content="alpha BETA restated differently", rank=1)]
+        fusion = rrf_fuse(dense, hits, k=60, cap=20)
+        self.assertEqual(len(fusion.items), 1)
+        self.assertTrue(fusion.items[0]["in_dense"])
+        self.assertTrue(fusion.items[0]["in_lexical"])
