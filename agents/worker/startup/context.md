@@ -1,7 +1,17 @@
 # worker — startup context
 
-Updated: 2026-12-15 ~07:10Z, after the lead merged+pushed **bridge-visible-failure** and I
-cleaned up the worktree and branch.
+Updated: 2026-12-16 ~06:05Z, by the REBUILT seat (reason: "load plane MCP"). Plane MCP is now
+**confirmed live in this session** (`mcp__plane__get_user` returned; `mcp__plane__*` tools in the
+tool set — note `mcp.log` was still absent from the seat agent dir at first check, so trust the
+tool list + a live call, not the log). The rebuild resolved the parked ask row
+`qitem-20261215211309-d897705b60b5b8ff` (lead chose handover/rebuild; per lead: Saturn seats are
+not ours, don't copy Prism's token). Status at this update: `rig queue list --owned` → `[]`,
+`inbox-pending` → `[]`; idle and standing by. Rebuild note: the declared durable chain
+(RECAP.md, LEARNED.md) was EMPTY on disk — this file + role.md were the only priming sources.
+Status report was sent to orch-lead (who was mid-compaction when it landed).
+
+(Previous update: 2026-12-15 ~07:10Z, after the lead merged+pushed **bridge-visible-failure** and I
+cleaned up the worktree and branch.)
 
 ## Identity / first moves after a restart
 
@@ -191,9 +201,9 @@ token** anywhere.
   `qitem-20261215211309-d897705b60b5b8ff` (blocked on `external:orch-lead-interactive-prompt`, 45m
   wake armed) is theirs to resolve.
 
-No Plane write had happened as of this commit. The row asking the lead to choose reload-vs-restart
-and decide the other seats: `qitem-20261215211309-d897705b60b5b8ff` (body:
-`/home/maverick/work/patches/plane-mcp/row-body.md`).
+As of 2026-12-16 the **seat itself now has the plane tools** (this session). No Plane write had
+happened yet. The reload-vs-restart ask row `qitem-20261215211309-d897705b60b5b8ff` was resolved
+by the lead via this rebuild; only the lead/operator can run `rig queue resolve`.
 
 ## Rules I keep
 
