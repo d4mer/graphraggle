@@ -2021,3 +2021,57 @@ image-only DOCX returning images though its text raises `docx_empty`, corrupt an
 flagged not raised, config-bounded limits, lazy readers re-hashing to the recorded sha,
 header parsing for webp/tiff/jpeg without Pillow, and the page-text contract above. Suite:
 `2008 passed, 2 skipped, 2 warnings, 346 subtests passed` (was 1989 / 2 / 346).
+
+## 2026-12-16 — OCR reader service, client and result cache (GRAG-97 / IMG-06)
+
+`services/image_reader/` (new, deploys on sigma as its own venv — the gateway and
+ingest-worker images gain nothing): a small FastAPI/uvicorn CPU service. `POST /ocr`
+(multipart field `file` or JSON `{"image_b64": ...}`, Bearer key read per request from
+`IMAGE_READER_KEY_FILE`, constant-time compared, never logged) answers
+`{"engine", "lines": [{text, confidence, box}], "text", "mean_confidence", "elapsed_ms"}`;
+`GET /health` is open and counts-only. Engines (`engines.py`): RapidOCR
+(rapidocr-onnxruntime, CPU — onnxruntime not onnxruntime-gpu, the 2060 keeps serving
+rerank/embeddings) primary, tesseract CLI fallback — when an engine returns fewer usable
+lines than `OCR_MIN_STRINGS` (3) the next engine runs, and the engine that produced the
+accepted lines is reported. Bounded: `OCR_MAX_IMAGE_BYTES` (25,000,000), `OCR_MAX_PIXELS`
+(40,000,000 — deliberately above the collector's 16M since the service answers for more
+than the collector), one OCR per process (asyncio lock; scale = more units behind the
+tunnel, not threads). Undecodable bytes → 400 `bad_image`, over-limit → 413 `too_large`,
+engine crash after fallbacks → 500 `engine_error`, no engines installed → 503 — the
+module imports and serves with ZERO OCR libraries present, which is what lets this repo's
+suite drive it in-process with fake engines (`requirements.txt` pins the sigma venv; ops
+row IMG-10 installs and runs it as a systemd user unit).
+
+`app/image_cache.py` (new): sqlite result cache in the mounted state dir, same shape and
+never-raises rules as `rerank_cache.py` (WAL + busy_timeout so gateway and worker share
+the file; TTL 180 days; `IMAGE_CACHE_PATH` default `state/image_cache.sqlite3`;
+`max_rows=0` disables). Key = image sha256 + engine id + version: sha256 means repeated
+logos and re-ingest cost nothing (the corpus shape: 385 placements, 59 unique images);
+engine id keeps IMG-07's VLM rows (`vlm-...`) apart from OCR rows in one file; version is
+the caller's prompt/pipeline version so a prompt bump self-invalidates. `CACHE_VERSION`
+covers stored-shape changes.
+
+`app/image_ocr.py` (new): the httpx client both gateway and worker use.
+`OcrClient.ocr_image(data)` checks the cache (sha of the bytes, engine id `ocr`, version
+`v1`) before touching the network and never raises for service reasons — it returns
+`OcrResult(status, reason)` with a closed reason vocabulary (`not_configured`,
+`unreachable`, `timeout`, `bad_image`, `too_large`, `auth_failed`, `engine_error`,
+`bad_response`) so IMG-08 can write per-image markers instead of failing documents.
+Timeouts wait rather than cut: `IMAGE_OCR_TIMEOUT` 600 s per request; transport failures
+additionally retry `IMAGE_OCR_RETRIES` (2) times waiting `IMAGE_OCR_RETRY_WAIT` (5 s);
+4xx/5xx never retry. Failures are never cached (an outage must not poison later runs of
+the same image). `log_fields()` is counts-only: images, cache hits, calls, engine mix,
+failure reasons — never text, bytes or the key. Env: `IMAGE_OCR_URL`,
+`IMAGE_OCR_KEY_FILE` (path, value never configured where a human sees it).
+
+Tests (22): `tests/test_image_reader_service.py` — fake engines, in-process ASGI: open
+health, 401 (missing and wrong key), multipart and base64 both answered with the engine
+named, sparse-first-engine fallback to tesseract, all-sparse returns the best, engine
+crash → 503/500 `engine_error`, `bad_image`/`too_large`/malformed-body responses bounded,
+and the import-with-nothing-installed guarantee. `tests/test_image_ocr_client.py` — cache
+round-trip, engine/version namespace isolation, TTL + LRU eviction, degraded cache never
+raises, two instances sharing one file; client hit/miss (a hit opens no socket), outage →
+`unreachable` after exactly retries+1 attempts and nothing poisoned, `timeout`, 401 not
+retried, 400/413/503 mapping, malformed 200 → `bad_response`, unconfigured client touches
+no network, log fields serialisable and text-free. Suite:
+`2030 passed, 2 skipped, 2 warnings, 346 subtests passed` (was 2008 / 2 / 346).
