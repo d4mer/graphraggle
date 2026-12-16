@@ -65,6 +65,10 @@ KV_CHUNKS_FILENAME = "kv_store_text_chunks.json"
 # free text: a run must be able to count each failure mode separately.
 LEXICAL_FALLBACK_REASONS = (
     "index_missing",          # no lexical index file (nothing built yet)
+    "index_tokenizer_mismatch",  # the index was BUILT with a different LEXICAL_STEMMER than
+                                  # is now configured: BM25 results would be quietly wrong,
+                                  # so the leg stands down until a rebuild (the reason name
+                                  # says what to do — rebuild via POST /lexical/rebuild)
     "lexical_query_failed",   # the FTS5 query raised (corrupt index, bad SQL)
     "no_lexical_candidates",  # BM25 answered with an empty list; fusion would be a no-op
     "dense_retrieval_failed", # /query/data raised
@@ -85,13 +89,32 @@ LEXICAL_FALLBACK_REASONS = (
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 # An explicit chunk id is only trusted in these shapes; anything else (a reference ordinal
 # like "1", a doc id) must never become a fusion key, so the content hash is used instead.
-_CHUNK_ID_RE = re.compile(r"^(?:chunk-[0-9a-f]{16,}|[0-9a-f]{32,})$")
+# Shapes: `chunk-<hex16,>` and bare `<hex32,>` from older stacks; `doc-<hex>-chunk-<digits>`
+# is what this stack's /query/data actually returns (Hermes GRAG-104 validation: without it
+# every dense item fell back to the content hash, which works but couples fusion to
+# byte-identical whitespace).
+_CHUNK_ID_RE = re.compile(r"^(?:doc-[0-9a-f]+-chunk-\d+|chunk-[0-9a-f]{16,}|[0-9a-f]{32,})$")
 
-# Porter stemming on top of unicode61 — the offline measurement's variant B: the stemmer is
-# worth one extra flipped probe (91 vs 90), and stemming the QUERY terms comes free with it.
-_FTS_CREATE = ("CREATE VIRTUAL TABLE chunks_fts USING fts5("
-               "chunk_id UNINDEXED, file_path UNINDEXED, doc_id UNINDEXED, content,"
-               " tokenize='porter unicode61 remove_diacritics 2')")
+# Stemmer as a setting (LEXICAL_STEMMER, GRAG-105). Hermes' offline measurement: on 30
+# source-avoiding paraphrases BM25 hit@20 was 14 unstemmed vs 10 stemmed (original wording
+# 24 vs 23) — stemming was a net loss, so the DEFAULT is "none". The tokenizer is baked
+# into the FTS5 table at CREATE time, so the index records it and the query path refuses a
+# mismatch rather than mixing two tokenizations.
+STEMMERS = ("none", "porter")
+
+
+def normalise_stemmer(value: Optional[str]) -> str:
+    """Config text -> enum value; anything unrecognised is "none" (the safe default: an
+    unknown tokenizer name must not silently keep an old porter index queryable)."""
+    return "porter" if str(value or "").strip().lower() == "porter" else "none"
+
+
+def _fts_create_sql(stemmer: str) -> str:
+    tokenizer = ("porter unicode61 remove_diacritics 2" if stemmer == "porter"
+                 else "unicode61 remove_diacritics 2")
+    return ("CREATE VIRTUAL TABLE chunks_fts USING fts5("
+            "chunk_id UNINDEXED, file_path UNINDEXED, doc_id UNINDEXED, content,"
+            f" tokenize='{tokenizer}')")
 
 
 class LexicalError(RuntimeError):
@@ -160,12 +183,16 @@ def _open_index(db_path: Path) -> sqlite3.Connection:
 
 
 def build_index(chunks: dict[str, dict[str, str]], db_path: Optional[str] = None,
-                source_path: Optional[Path] = None) -> dict[str, int]:
+                source_path: Optional[Path] = None,
+                stemmer: Optional[str] = None) -> dict[str, int]:
     """Build the FTS5 index over `chunks` into a temp file, then atomically replace the live one.
 
     Atomicity is the whole refresh story: the gateway reads the index on the query path while
     the worker rebuilds it in its own process, so a half-written file must never be visible
     (write a sibling, ``os.replace`` it, same directory, same filesystem as LEXICAL_INDEX_PATH).
+
+    `stemmer` (or the LEXICAL_STEMMER setting) decides the FTS5 tokenizer at CREATE time and
+    is recorded in the index meta; the query path refuses to use an index built differently.
     """
     target = Path(db_path or settings.lexical_index_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -174,8 +201,10 @@ def build_index(chunks: dict[str, dict[str, str]], db_path: Optional[str] = None
     tmp = Path(tmp_name)
     try:
         connection = _open_index(tmp)
+        stem = normalise_stemmer(stemmer if stemmer is not None
+                                 else settings.lexical_stemmer)
         try:
-            connection.execute(_FTS_CREATE)
+            connection.execute(_fts_create_sql(stem))
             connection.executemany(
                 "INSERT INTO chunks_fts (chunk_id, file_path, doc_id, content) VALUES (?, ?, ?, ?)",
                 [(chunk_id, value["file_path"], value["doc_id"], value["content"])
@@ -206,7 +235,8 @@ def build_index(chunks: dict[str, dict[str, str]], db_path: Optional[str] = None
                 [("rebuilt_at", now),
                  ("chunks", str(len(chunks))),
                  ("documents", str(len({value["doc_id"] or value["file_path"] for value in chunks.values()}))),
-                 ("tokens", str(int(total_tokens)))],
+                 ("tokens", str(int(total_tokens))),
+                 ("stemmer", stem)],
             )
             connection.commit()
         finally:
@@ -219,10 +249,12 @@ def build_index(chunks: dict[str, dict[str, str]], db_path: Optional[str] = None
                                                           if source_path is not None else None))
 
 
-def rebuild_index(chunks_dir: Optional[str] = None, db_path: Optional[str] = None) -> dict[str, Any]:
+def rebuild_index(chunks_dir: Optional[str] = None, db_path: Optional[str] = None,
+                  stemmer: Optional[str] = None) -> dict[str, Any]:
     """Full rescan of the chunk store into the gateway's index. Returns counts, never text."""
     chunks = read_text_chunks(chunks_dir)
-    return build_index(chunks, db_path, source_path=chunks_source_path(chunks_dir))
+    return build_index(chunks, db_path, source_path=chunks_source_path(chunks_dir),
+                       stemmer=stemmer)
 
 
 def index_summary(db_path: Optional[str] = None,
@@ -247,6 +279,8 @@ def index_summary(db_path: Optional[str] = None,
         "documents": int(meta.get("documents", 0) or 0),
         "tokens": int(meta.get("tokens", 0) or 0),
         "rebuilt_at": meta.get("rebuilt_at"),
+        # An index built before GRAG-105 has no stemmer in meta and WAS porter-only.
+        "stemmer": meta.get("stemmer", "porter"),
     }
     source = chunks_source_path(chunks_dir)
     summary["source_present"] = source.is_file()
@@ -265,8 +299,9 @@ def _fts_query(text: str, max_terms: int = 64) -> str:
     Quoting every token neutralises FTS5 syntax (``AND``/``OR``/``NEAR``/operators), and OR
     is the right recall shape for retrieval: an AND would drop the whole query because of one
     absent word, which is exactly how a vocabulary-mismatch miss would reappear inside the
-    lexical leg. Porter stemming applies to these terms through the index tokenizer, so
-    "running" also matches "runs".
+    lexical leg. With LEXICAL_STEMMER=porter the INDEX tokenizer stems these terms too
+    ("running" matches "runs"); with the default none, matching is literal — which measured
+    better on paraphrases and is what the index_tokenizer_mismatch check keeps consistent.
     """
     seen: set[str] = set()
     terms: list[str] = []
@@ -289,11 +324,42 @@ class LexicalHit:
 
 
 def search(query: str, *, top_n: Optional[int] = None,
-           db_path: Optional[str] = None) -> list[LexicalHit]:
-    """BM25 over the gateway's index. Raises LexicalError; the caller degrades around it."""
+           db_path: Optional[str] = None, stemmer: Optional[str] = None) -> list[LexicalHit]:
+    """BM25 over the gateway's index. Raises LexicalError; the caller degrades around it.
+
+    The index tokenizer is baked in at CREATE time, so the query path checks the recorded
+    stemmer against the configured one first: a porter index queried with unstemmed terms
+    (or the reverse) returns quietly-wrong rankings, which is worse than no lexical leg.
+    Mismatch -> LexicalError("index_tokenizer_mismatch") -> fallback with a rebuild message.
+    """
     target = Path(db_path or settings.lexical_index_path)
     if not target.is_file():
         raise LexicalError("index_missing", "lexical index not built")
+    expected = normalise_stemmer(stemmer if stemmer is not None
+                                 else settings.lexical_stemmer)
+    try:
+        probe = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
+        try:
+            built = probe.execute("SELECT value FROM meta WHERE key = 'stemmer'").fetchone()
+        except sqlite3.Error as exc:
+            # "no such table: meta" = an index built before this setting existed (legacy
+            # porter, handled below); anything else ("file is not a database") is the
+            # corruption the main query would report anyway — reported here, same reason.
+            if "no such table" not in str(exc).lower():
+                raise LexicalError("lexical_query_failed", type(exc).__name__) from None
+            built = None
+        finally:
+            probe.close()
+    except sqlite3.Error as exc:
+        raise LexicalError("index_missing",
+                           f"lexical index unreadable: {type(exc).__name__}") from None
+    built_stemmer = normalise_stemmer(built[0]) if built else "porter"
+    if built_stemmer != expected:
+        raise LexicalError(
+            "index_tokenizer_mismatch",
+            f"lexical index was built with LEXICAL_STEMMER='{built_stemmer}' but "
+            f"'{expected}' is configured; rebuild it (POST /lexical/rebuild or "
+            "scripts/rebuild_lexical_index.py)")
     expression = _fts_query(query)
     if not expression:
         return []
@@ -382,7 +448,19 @@ def dense_chunk_items(body: Any) -> list[dict[str, Any]]:
     # occupy two pool slots.
     seen: set[str] = set()
     unique: list[dict[str, Any]] = []
+    # A trusted id beats the content hash for identity, whichever order the two arrive in:
+    # collect the ids known for each chunk text first, then re-key id-less twins onto them so
+    # the same chunk can never occupy two pool slots (GRAG-105: the real /query/data shape
+    # mixes id-bearing and id-less views of the same chunk).
+    id_by_hash: dict[str, str] = {}
     for item in items:
+        if item["chunk_id"]:
+            id_by_hash.setdefault(content_hash(item["content"]), item["chunk_id"])
+    for item in items:
+        if not item["chunk_id"]:
+            trusted = id_by_hash.get(content_hash(item["content"]))
+            if trusted:
+                item = {**item, "key": trusted, "chunk_id": trusted}
         if item["key"] in seen:
             continue
         seen.add(item["key"])
@@ -420,6 +498,10 @@ def rrf_fuse(dense: Sequence[dict[str, Any]], hits: Sequence[LexicalHit],
         key = item["key"]
         merged[key] = {"key": key, "file_path": item.get("file_path", ""),
                        "content": item.get("content", ""), "in_dense": True, "in_lexical": False,
+                       # chunk_id must ride along: the id bridge below reads it back, and
+                       # without it a dense item that DOES carry the id only ever met its
+                       # BM25 twin through the content hash (GRAG-105 caught this).
+                       "chunk_id": item.get("chunk_id", ""),
                        "rrf": 0.0, "dense_rank": rank, "lexical_rank": 0}
         merged[key]["rrf"] += 1.0 / (k_value + rank)
 
@@ -439,7 +521,8 @@ def rrf_fuse(dense: Sequence[dict[str, Any]], hits: Sequence[LexicalHit],
             entry["rrf"] += 1.0 / (k_value + hit.rank)
             continue
         merged[hit.chunk_id] = {"key": hit.chunk_id, "file_path": hit.file_path,
-                                "content": hit.content, "in_dense": False, "in_lexical": True,
+                                "content": hit.content, "in_dense": False,
+                                "in_lexical": True, "chunk_id": hit.chunk_id,
                                 "rrf": 1.0 / (k_value + hit.rank),
                                 "dense_rank": 0, "lexical_rank": hit.rank}
 

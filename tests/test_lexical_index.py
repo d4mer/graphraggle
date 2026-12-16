@@ -7,6 +7,7 @@ of this leg is Hermes' offline measurement and, later, a paraphrase run — not 
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -174,3 +175,84 @@ class TestFtsQueryConstruction(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStemmerSetting(LexicalTempCase):
+    """GRAG-105: LEXICAL_STEMMER as a setting, default none, mismatch refuses."""
+
+    CONTENT = {"ch-1": {"content": "We ship boxes weekly from the warehouse.",
+                        "file_path": "a.txt", "full_doc_id": "d1"},
+               "ch-2": {"content": "The runner is running the trial now.",
+                        "file_path": "b.txt", "full_doc_id": "d2"}}
+
+    def build_with(self, stemmer):
+        _write_store(self.dir, self.CONTENT)
+        return lexical.rebuild_index(chunks_dir=str(self.dir), db_path=self.db,
+                                     stemmer=stemmer)
+
+    def test_default_build_matches_literally_not_by_stem(self):
+        self.build_with(None)                       # settings default: none
+        self.assertEqual([h.content for h in self.search("boxes")],
+                         ["We ship boxes weekly from the warehouse."])
+        self.assertEqual(self.search("box"), [])    # no stem folding without porter
+        self.assertEqual([h.content for h in self.search("running")],
+                         ["The runner is running the trial now."])
+        # ...and unstemmed means UNstemmed: neither direction folds
+        self.assertEqual(self.search("run"), [])
+
+    def test_porter_index_stems_both_sides(self):
+        self.build_with("porter")
+        hits = lexical.search("box", db_path=self.db, stemmer="porter")
+        self.assertEqual([h.content for h in hits],
+                         ["We ship boxes weekly from the warehouse."])
+        # porter folds running<->runs<->run on BOTH sides (the query is stemmed by the
+        # index tokenizer too); which exact words stem together is porter's table, so the
+        # assertion is the pair that must hold: a stem-only query finds the inflected text
+        self.assertEqual(len(lexical.search("running", db_path=self.db,
+                                             stemmer="porter")), 1)
+        self.assertEqual(len(lexical.search("runs", db_path=self.db,
+                                             stemmer="porter")), 1)
+
+    def test_the_index_records_the_tokenizer_it_was_built_with(self):
+        _write_store(self.dir, self.CONTENT)
+        lexical.rebuild_index(chunks_dir=str(self.dir), db_path=self.db, stemmer="porter")
+        self.assertEqual(lexical.index_summary(db_path=self.db)["stemmer"], "porter")
+        lexical.rebuild_index(chunks_dir=str(self.dir), db_path=self.db)   # default none
+        self.assertEqual(lexical.index_summary(db_path=self.db)["stemmer"], "none")
+
+    def test_mismatch_between_setting_and_index_refuses_with_a_named_reason(self):
+        self.build_with("porter")
+        with self.assertRaises(lexical.LexicalError) as ctx:
+            lexical.search("boxes", db_path=self.db, stemmer="none")
+        self.assertEqual(ctx.exception.reason, "index_tokenizer_mismatch")
+        self.assertIn("rebuild", str(ctx.exception).lower())
+        self.build_with("none")
+        with self.assertRaises(lexical.LexicalError) as ctx:
+            lexical.search("boxes", db_path=self.db, stemmer="porter")
+        self.assertEqual(ctx.exception.reason, "index_tokenizer_mismatch")
+        self.assertIn("index_tokenizer_mismatch", lexical.LEXICAL_FALLBACK_REASONS)
+
+    def test_a_legacy_index_without_the_meta_row_is_treated_as_porter(self):
+        self.build_with("porter")
+        connection = sqlite3.connect(self.db)
+        connection.execute("DELETE FROM meta WHERE key = 'stemmer'")
+        connection.commit()
+        connection.close()
+        # porter query still works (that is how it was built)...
+        self.assertTrue(lexical.search("box", db_path=self.db, stemmer="porter"))
+        # ...while the new default refuses until a rebuild says so explicitly
+        with self.assertRaises(lexical.LexicalError) as ctx:
+            lexical.search("box", db_path=self.db, stemmer="none")
+        self.assertEqual(ctx.exception.reason, "index_tokenizer_mismatch")
+
+    def test_rebuild_after_a_switch_serves_again(self):
+        self.build_with("porter")
+        with self.assertRaises(lexical.LexicalError):
+            lexical.search("boxes", db_path=self.db, stemmer="none")
+        self.build_with("none")
+        self.assertTrue(lexical.search("boxes", db_path=self.db, stemmer="none"))
+
+    def test_unknown_stemmer_values_normalise_to_none(self):
+        self.assertEqual(lexical.normalise_stemmer("Porter"), "porter")
+        self.assertEqual(lexical.normalise_stemmer("snowball"), "none")
+        self.assertEqual(lexical.normalise_stemmer(None), "none")

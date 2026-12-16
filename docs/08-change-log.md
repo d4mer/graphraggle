@@ -2122,3 +2122,37 @@ after retries, 401 not retried, three malformed-reply shapes, hard tail off by d
 and per-image when on, unconfigured client inert, two clients never hit the primary
 concurrently, log fields key-free. Suite:
 `2051 passed, 2 skipped, 2 warnings, 346 subtests passed` (was 2030 / 2 / 346).
+
+## 2026-12-16 — lexical leg fixes from Hermes' validation (GRAG-105)
+
+Two changes from Hermes' real-corpus validation of the lexical leg (fusion itself won:
+81 -> 93 on the 100 probes, 0 regressions; these are the two findings).
+
+**Chunk-id regex widened.** This stack's `/query/data` chunk ids are
+`doc-<hex32>-chunk-NNN`; `_CHUNK_ID_RE` only trusted `chunk-<hex16,>` and bare `<hex32,>`,
+so every dense item met its BM25 twin through the content hash — correct while the bytes
+agree, fragile if any normalisation ever differs (one chunk would occupy two pool slots and
+dilute the cap). The pattern now also accepts `doc-<hex>-chunk-<digits>` (old shapes kept;
+non-hex or non-digit lookalikes stay untrusted), and `dense_chunk_items` re-keys id-less
+duplicates onto the trusted id of the same text, in either arrival order, so the same chunk
+can never double-slot. Writing the test also caught a latent bug in `rrf_fuse`: merged
+entries never carried `chunk_id`, so the id bridge between the two lists was dead code —
+fixed, with a test where the id must merge two DIFFERENT texts (id match preferred over
+hash).
+
+**Stemmer is a setting: `LEXICAL_STEMMER` (`none` default, `porter`).** The shipped index
+always built with `porter unicode61`; Hermes' offline run measured stemming as a net loss
+(BM25 hit@20 on 30 source-avoiding paraphrases: 14 unstemmed vs 10 stemmed; original
+wording 24 vs 23). The FTS5 table is now created with `unicode61` (none) or
+`porter unicode61` and records its tokenizer in index meta; `search()` refuses a
+setting/index mismatch with fallback reason `index_tokenizer_mismatch` (message names the
+rebuild route) instead of returning quietly-wrong rankings; indexes predating the setting
+read as `porter`. `/lexical/status` reports `stemmer`. Unknown values normalise to `none`.
+docs/05 carries the live-doc rule: default, why, the mismatch semantics, and that switching
+takes effect on the next rebuild. Tests (11 new): literal vs stemmed matching on a
+plural/singular fixture (the switch demonstrably changes what matches), meta recording,
+mismatch both directions, legacy index treated as porter, rebuild-after-switch serves,
+reason in the enum, id shapes trusted/untrusted, no double-slotting in both orders,
+id-merge across lists with differing text. No existing lexical test needed changing for the
+default flip (none of them depended on stemming). Flag stays OFF; nothing deployed.
+Suite: `2062 passed, 2 skipped, 2 warnings, 346 subtests passed` (was 2051 / 2 / 346).

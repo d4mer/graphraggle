@@ -364,6 +364,11 @@ class Settings(BaseSettings):
     # directory). The ingest worker rebuilds it; the gateway reads it on the query path.
     lexical_index_path: str = Field(default="state/lexical_index.sqlite3",
                                     alias="LEXICAL_INDEX_PATH")
+    # FTS5 tokenizer choice (GRAG-105): "none" (literal unicode61 matching — the default
+    # after Hermes measured paraphrase hit@20 at 14 unstemmed vs 10 stemmed) or "porter".
+    # The tokenizer is baked into the index at build time; changing this setting without a
+    # rebuild makes the lexical leg fall back (index_tokenizer_mismatch), never guess.
+    lexical_stemmer: str = Field(default="none", alias="LEXICAL_STEMMER")
     # The directory holding LightRAG's `kv_store_text_chunks.json` — the chunk store read
     # READ-ONLY to build the index (in the container this is the read-only `lightrag_store`
     # mount). Pointing this at a writable LightRAG directory is a configuration error the

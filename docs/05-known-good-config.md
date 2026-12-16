@@ -528,8 +528,9 @@ MIN_RERANK_SCORE=0.0                           # not optional; the runbook says 
 **What it is.** A second candidate source for the Ollama bridge. The stable misses in the
 2026-12 bridge baseline (82/100) were lost at *candidate generation*: the evidence chunk never
 enters the pool, so widening context flips nothing (Hermes measured both). The lever is a BM25
-list — SQLite FTS5 (`porter unicode61`) over LightRAG's own text chunks — fused with the dense
-pool by Reciprocal Rank Fusion (rank-based, `LEXICAL_RRF_K=60`), pool capped at
+list — SQLite FTS5 (unicode61; Porter stemming optional via `LEXICAL_STEMMER`, see below) over
+LightRAG's own text chunks — fused with the dense pool by Reciprocal Rank Fusion (rank-based,
+`LEXICAL_RRF_K=60`), pool capped at
 `BRIDGE_CHUNK_TOP_K`. Offline it flipped 9 of 18 stable misses with zero regressions
 (82 → 91/100 upper bound; probes were authored from source text, so treat 91 as an upper
 bound — a paraphrase run decides rollout). Design, code: `app/lexical.py`, `app/api.py`
@@ -548,7 +549,7 @@ lexical leg stands down and the request takes the shipped path.
 the log reason: `index_missing`, `lexical_query_failed`, `no_lexical_candidates`,
 `dense_retrieval_failed`, `dense_no_chunks`, `fusion_empty`, `context_empty`,
 `generation_failed`, `generation_empty`, `generation_declined`, `keyword_outage`,
-`company_scoping_active`. A request never fails because of this leg.
+`company_scoping_active`, `index_tokenizer_mismatch`. A request never fails because of this leg.
 
 **Settings** (all default-off/default-value; `BRIDGE_LEXICAL_ENABLED` is the only switch):
 
@@ -558,7 +559,20 @@ LEXICAL_RRF_K=60               # RRF constant; 60 is the canonical value and wha
 LEXICAL_TOP_N=40               # BM25 depth before fusion (pool cap still bounds what enters)
 LEXICAL_INDEX_PATH=state/lexical_index.sqlite3   # gateway-owned state, never LightRAG's dir
 LEXICAL_CHUNKS_DIR=lightrag_store                # READ-ONLY source: kv_store_text_chunks.json
+LEXICAL_STEMMER=none             # none (default) or porter — see the stemmer note below
 ```
+
+**Stemmer (`LEXICAL_STEMMER`, GRAG-105).** The FTS5 tokenizer is baked into the index at
+build time, so it is a build- *and* query-time setting: `none` (default) builds with plain
+`unicode61` — literal matching; `porter` builds with `porter unicode61`, which folds
+plurals/verb forms on both sides. Hermes' offline comparison on 30 source-avoiding
+paraphrases measured `none` ahead (BM25 hit@20 14 vs 10; original wording 24 vs 23), which
+is why the default flipped from the always-on Porter of the first ship. The index records
+which tokenizer it was built with; if the setting and the built index disagree, the lexical
+leg does **not** guess — it falls back with reason `index_tokenizer_mismatch` until you
+rebuild (`POST /lexical/rebuild` or the script). Indexes built before this setting existed
+are treated as `porter`, so after upgrading, switching to `none` takes effect on the next
+rebuild (the ingest worker rebuilds on the next ingested document anyway).
 
 `compose.yml` mounts `./lightrag_store` into `gateway-api` and `ingest-worker` **read-only**
 for this; the index itself is written into `./state`. The ingest worker rebuilds the index
