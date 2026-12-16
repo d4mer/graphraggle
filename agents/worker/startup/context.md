@@ -1,7 +1,7 @@
 # worker — startup context
 
-Updated: 2026-12-16 ~12:40Z, GRAG-104 **merged** (worktree cleaned); GRAG-94 **handed
-back, awaiting merge**.
+Updated: 2026-12-16 ~13:05Z, GRAG-104 + GRAG-94 **merged** (worktrees cleaned); GRAG-95
+**handed back, awaiting merge**.
 
 ## Identity / first moves after a restart
 
@@ -13,20 +13,41 @@ rig queue inbox-pending dev-worker@graphraggle
 
 Then read this file. Repo: `/home/maverick/work/graphraggle` (cwd). Venv: `.venv/` (Python
 3.14). Tests: `.venv/bin/python -m pytest tests/ -q`.
-**Baseline: 1971 passed / 2 skipped / 2 warnings / 346 subtests** on local master (now
-includes GRAG-104 lexical); the open img03 branch measures **1989 / 2 / 346**. Verify before
-comparing numbers after a merge.
+**Baseline: 1989 passed / 2 skipped / 2 warnings / 346 subtests** on local master (now
+includes GRAG-104 lexical + GRAG-94 img03 fixtures); the open img04 branch measures
+**2008 / 2 / 346**. Verify before comparing numbers after a merge.
 
 ## State of play
 
 1. GRAG-104 lexical BM25 leg — **MERGED by the lead** (was `4780e36`); worktree and branch
    removed. Report: /home/maverick/work/patches/qitem-20261216092407/handoff-body.md
-2. GRAG-94 IMG-03 synthetic image fixtures — branch `worker/synthetic-image-fixtures` @
-   `f75652b`, worktree `/home/maverick/work/graphraggle-img03` (from master `974a0af`).
-   Plane In Review. Long report: /home/maverick/work/patches/qitem-20261216101500/handoff-body.md
+2. GRAG-94 IMG-03 synthetic image fixtures — **MERGED by the lead** (was `f75652b`);
+   worktree/branch removed. Report: /home/maverick/work/patches/qitem-20261216101500/handoff-body.md
+3. GRAG-95 IMG-04 image collector — branch `worker/image-collector` @ `202695d`, worktree
+   `/home/maverick/work/graphraggle-img04` (from master `c2addda`). Plane In Review.
+   Report: /home/maverick/work/patches/qitem-20261216113130/handoff-body.md
 After each merge I remove its worktree + branch (`git worktree remove`, `git branch -d`) and
 refresh this file. Suite on the img03 branch (which contains lexical): **1989 passed / 2
 skipped / 2 warnings / 346 subtests**.
+
+## What IMG-04 is (contract the later image rows consume)
+`app/image_collect.py`: `collect_images(path, config=...)` → ImageRef(sha256, mime, w/h,
+byte_size, lazy read_bytes(), source_type, page 1-based | slide 1-based | section_index
+(DOCX body block / pptx layout idx), order_index, in_table, decoration+reason
+{small, aspect_ratio, repeated_logo, layout_or_master}, skipped_reason
+{max_images_per_document, max_pixels, max_image_bytes, corrupt, missing_part},
+location_label). PDF images: poppler `pdfimages -j -png -p` (JPEG byte-exact → manifest
+embedded_sha256 joins; lazy reader = per-page re-extract by page-local INDEX because NNN
+numbering is invocation-dependent). DOCX stdlib ZIP/XML in _iter_blocks order (blip +
+v:imagedata); PPTX uses pptx_extract._reading_order incl. groups; dims/corrupt from header
+parsers (PNG/JPEG/GIF/BMP/WEBP/TIFF) + container-tail (no Pillow added).
+`collect_report()` = counts-only for Hermes. Config: IMAGE_MIN_SIDE 100,
+IMAGE_MAX_ASPECT_RATIO 10.0, IMAGE_LOGO_MIN_PLACEMENTS 3, IMAGE_MAX_IMAGES_PER_DOC 200,
+IMAGE_MAX_PIXELS 16M (< the 20.28M oversized fixture), IMAGE_MAX_IMAGE_BYTES 25M — NO
+wiring, worker SUPPORTED unchanged (test pins); IMG-08 activates.
+`app/pdf_extract.extract_pdf_pages(path)` → list[str] per page, same per-page cleaning +
+join_wrapped_rows; pinned: "\n\n".join(pages) == extract_pdf_text(path) byte-exact; scan
+pages kept as ""; never raises pdf_empty.
 
 ## What IMG-03 is (for the next seat — the later image rows test against this)
 `scripts/make_synthetic_images.py`: seeded generator (Pillow + python-pptx only; PDFs
