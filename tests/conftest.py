@@ -99,3 +99,12 @@ def _guarded_connect_ex(self, address, *args):
 
 socket.socket.connect = _guarded_connect
 socket.socket.connect_ex = _guarded_connect_ex
+
+
+# Synthetic image bundle (Plane GRAG-94 / IMG-03): the session-scoped `image_bundle`
+# fixture. Defined in tests/image_fixtures.py so non-pytest scripts can reuse the helpers.
+import sys as _sys
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in _sys.path:
+    _sys.path.insert(0, _TESTS_DIR)
+from image_fixtures import image_bundle  # noqa: E402,F401  (fixture registration)
