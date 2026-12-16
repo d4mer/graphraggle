@@ -370,6 +370,22 @@ class Settings(BaseSettings):
     # gateway cannot prevent, so do not create one: mount it :ro.
     lexical_chunks_dir: str = Field(default="lightrag_store", alias="LEXICAL_CHUNKS_DIR")
 
+    # ── GRAG-95 (IMG-04): image collector bounds, consumed by app/image_collect.py ──
+    # Nothing is wired into the worker yet (that is IMG-08 behind IMAGE_INGEST_ENABLED),
+    # so these knobs change no current behaviour; they bound the collector when it runs.
+    # Furniture rules: below min_side on either edge, or aspect ratio at/above
+    # max_aspect, or the same image bytes on at least logo_min distinct pages/slide
+    # positions (the logo-on-every-page pattern from the corpus inventory, 59 images /
+    # 385 placements in one PDF alone). Limits: over-limit images come back flagged
+    # skipped_reason, never raised; max_pixels below the IMG-03 oversized fixture's
+    # 20,280,000 px is deliberate so that fixture demonstrates the flag.
+    image_min_side: int = Field(default=100, alias="IMAGE_MIN_SIDE")
+    image_max_aspect_ratio: float = Field(default=10.0, alias="IMAGE_MAX_ASPECT_RATIO")
+    image_logo_min_placements: int = Field(default=3, alias="IMAGE_LOGO_MIN_PLACEMENTS")
+    image_max_per_document: int = Field(default=200, alias="IMAGE_MAX_IMAGES_PER_DOC")
+    image_max_pixels: int = Field(default=16_000_000, alias="IMAGE_MAX_PIXELS")
+    image_max_image_bytes: int = Field(default=25_000_000, alias="IMAGE_MAX_IMAGE_BYTES")
+
     multi_query_enabled: bool = Field(default=False, alias="MULTI_QUERY_ENABLED")
     multi_query_long_query_words: int = Field(default=20, alias="MULTI_QUERY_LONG_QUERY_WORDS")
     multi_query_rewrite_count: int = Field(default=2, alias="MULTI_QUERY_REWRITE_COUNT")
