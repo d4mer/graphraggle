@@ -386,6 +386,17 @@ class Settings(BaseSettings):
     image_max_pixels: int = Field(default=16_000_000, alias="IMAGE_MAX_PIXELS")
     image_max_image_bytes: int = Field(default=25_000_000, alias="IMAGE_MAX_IMAGE_BYTES")
 
+    image_ocr_url: Optional[str] = Field(default=None, alias="IMAGE_OCR_URL")
+    image_ocr_key_file: Optional[str] = Field(default=None, alias="IMAGE_OCR_KEY_FILE")
+    # Timeouts wait rather than cut (latency is not the concern; correctness is): the
+    # whole request gets 10 minutes by default, and transport failures additionally
+    # retry with a wait — CPU OCR of a dense page is slow by design.
+    image_ocr_timeout: int = Field(default=600, alias="IMAGE_OCR_TIMEOUT")
+    image_ocr_retries: int = Field(default=2, alias="IMAGE_OCR_RETRIES")
+    image_ocr_retry_wait: float = Field(default=5.0, alias="IMAGE_OCR_RETRY_WAIT")
+    image_cache_path: str = Field(default="state/image_cache.sqlite3",
+                                  alias="IMAGE_CACHE_PATH")
+
     multi_query_enabled: bool = Field(default=False, alias="MULTI_QUERY_ENABLED")
     multi_query_long_query_words: int = Field(default=20, alias="MULTI_QUERY_LONG_QUERY_WORDS")
     multi_query_rewrite_count: int = Field(default=2, alias="MULTI_QUERY_REWRITE_COUNT")

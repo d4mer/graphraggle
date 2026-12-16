@@ -1,0 +1,14 @@
+# Image reader service (Plane GRAG-97 / IMG-06) — its own venv on sigma (ops IMG-10).
+# Nothing from this file goes into the gateway or ingest-worker images.
+# CPU only: onnxruntime (not onnxruntime-gpu) is deliberate — the 2060 SUPER serves
+# production rerank :8083 and embeddings :8084 and must not gain OCR load.
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+python-multipart==0.0.20
+pillow==12.3.0
+rapidocr-onnxruntime==1.4.4
+onnxruntime==1.23.2
+# Pins mirror the gateway's proven fastapi/uvicorn pair; the rapidocr/onnxruntime pins
+# are what the feasibility venv used — ops (IMG-10) re-verifies on sigma at deploy.
+# Tesseract fallback needs the SYSTEM binary (apt: tesseract-ocr), not a pip package;
+# engines.TesseractEngine skips itself cleanly when it is absent.
