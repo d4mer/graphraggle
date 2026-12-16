@@ -23,3 +23,6 @@ Image -> text at ingest, then the existing chunker / embedder / citation path un
 - 2060 SUPER also serves prod rerank (:8083) and embeddings (:8084, no fail-open): any model load there must prove it leaves them healthy; stop rule on OOM. Never touch the 5060 Ti / 4060 Ti (Basalt LLM) on sigma.
 - macbookm1 is not used for image work.
 - Worker tests use synthetic images only (scripts/make_synthetic_company.py pattern); no corpus in repo.
+
+## Deferred (operator 2026-12-16)
+- Docling (docling-project/docling) as image/page collector: bake-off postponed until prod is stable. Build our own collector (IMG-04) meanwhile; no extractor swap.
