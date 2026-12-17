@@ -8,7 +8,9 @@ python-multipart==0.0.20
 pillow==12.3.0
 rapidocr-onnxruntime==1.4.4
 onnxruntime==1.23.2
-# Pins mirror the gateway's proven fastapi/uvicorn pair; the rapidocr/onnxruntime pins
-# are what the feasibility venv used — ops (IMG-10) re-verifies on sigma at deploy.
+# Pins mirror the gateway's proven fastapi/uvicorn pair. Deployed 2026-12-17 (IMG-10) on
+# sigma's /usr/bin/python3.12 with exactly these pins; the feasibility venv ran rapidocr
+# 1.2.3 on python 3.14 (1.4.4 is not installable there), so the two are NOT the same
+# environment: 1.4.4 recalls more on screenshots/charts/scans, less on flow diagrams.
 # Tesseract fallback needs the SYSTEM binary (apt: tesseract-ocr), not a pip package;
 # engines.TesseractEngine skips itself cleanly when it is absent.
