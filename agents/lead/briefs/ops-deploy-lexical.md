@@ -1,4 +1,4 @@
-# ops-runner: deploy the lexical (BM25) retrieval leg to production (DRAFT: do NOT start until the lead sends "GO deploy-lexical" in a queue note)
+# ops-runner: deploy the lexical (BM25) retrieval leg to production (operator GO given 2026-12-17; row qitem-20261217064723)
 
 Gate: operator approved writing this brief (2026-12-17); the deploy itself needs the operator's separate GO, relayed by the lead. Evidence: Hermes scratch/lexical-rerun/VERDICT.md (17 of 19 previously failing cells answer, 0 invented specifics; originals 81 -> 93 with 0 regressions on 130 runs).
 
