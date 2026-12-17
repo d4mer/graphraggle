@@ -1,0 +1,8 @@
+# Hermes: check the two live lexical answers (no new LLM calls)
+
+Context: the lexical leg went live in production 2026-12-17 (ops-runner report ~/rag-project/scratch/lexical-deploy/REPORT.md). Its two real questions saved their answers at ~/rag-project/scratch/lexical-deploy/out/E2_dev19.answer.json and E2_dev21.answer.json (0600, plus E2_summary.json). Probes dev19 and dev21 come from the existing probe set.
+Task: read those two saved answers and judge them against the source evidence. You make NO generation calls and no macbookm1 calls (reading files and the corpus only).
+Per answer: (1) does it answer the probe's expected evidence (correct / partial / wrong / honest absence); (2) any invented specifics (names, numbers, steps not in the corpus), checking each specific token against the source; (3) citations: do the cited sources contain what the answer says; (4) length compared with what the earlier dense-only answer for the same probe was, if a stored one exists from earlier runs (read it; do not regenerate).
+Also report from the gateway query log, counts only: how many bridge records since the flip (lexical_fallback values, lexical_generation_route values, lexical_context_chunks_used and lexical_context_trimmed ranges). The helper ~/rag-project/scratch/lexical-deploy/scripts/log_sweep.py prints those without any text; run it as is.
+Write each step as a script file under ~/rag-project/scratch/lexical-live-check/ and run it (no python3 -c, no chains).
+Deliverable: ~/rag-project/scratch/lexical-live-check/VERDICT.md (line 1 STATUS: JUDGED, then per-probe verdicts, counts, ids; NO corpus text, no question text, no answer text) plus DETAIL-operator-only.md (0600) for anything quoting text.
